@@ -250,6 +250,40 @@ type MigrationSaveRequest struct {
 	// StringParameters passed to MigrateOptions for string-typed QMP
 	// params. Optional.
 	StringParameters map[string]string `json:"stringParameters,omitempty"`
+
+	// SkipSharedMemory leaves guest RAM that is backed by a shared
+	// file out of the stream (QEMU's x-ignore-shared). The stream then
+	// carries device state and the few private RAM blocks only, and
+	// the caller is responsible for copying the backing files itself
+	// while the guest stays paused, and for putting them back before
+	// the restore's stream is loaded. A caller that can read those
+	// files directly can copy them on as many workers as it likes,
+	// which a single migration channel cannot. The restore side must
+	// pass the same capability to /migration/in.
+	SkipSharedMemory bool `json:"skipSharedMemory,omitempty"`
+}
+
+// migrationCapIgnoreShared is the QMP capability SkipSharedMemory maps to.
+const migrationCapIgnoreShared = "x-ignore-shared"
+
+// saveMigrateOptions builds the hypervisor options for a save from its
+// request. The request's own maps are not modified.
+func saveMigrateOptions(req MigrationSaveRequest) vc.MigrateOptions {
+	params := make(map[string]uint64, len(req.Parameters)+1)
+	for k, v := range req.Parameters {
+		params[k] = v
+	}
+	if _, ok := params["max-bandwidth"]; !ok {
+		params["max-bandwidth"] = saveDefaultMaxBandwidth
+	}
+	opts := vc.MigrateOptions{
+		Parameters:       params,
+		StringParameters: req.StringParameters,
+	}
+	if req.SkipSharedMemory {
+		opts.Capabilities = map[string]bool{migrationCapIgnoreShared: true}
+	}
+	return opts
 }
 
 // MigrationSaveResponse is the body returned by POST /migration/save.
@@ -910,7 +944,9 @@ const saveDefaultMaxBandwidth = uint64(10) << 30
 // MigrationSaveURL for semantics. Capabilities are NOT accepted from
 // the caller: multifd streams are not file-replayable and
 // pause-before-switchover is meaningless without a cutover, so the
-// save always runs on the single default migration channel.
+// save always runs on the single default migration channel. The one
+// exception is SkipSharedMemory, a named request field rather than a
+// free-form capability.
 func (s *service) handleMigrationSave(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -925,18 +961,8 @@ func (s *service) handleMigrationSave(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "sinkAddr is required", http.StatusBadRequest)
 		return
 	}
-	params := req.Parameters
-	if params == nil {
-		params = map[string]uint64{}
-	}
-	if _, ok := params["max-bandwidth"]; !ok {
-		params["max-bandwidth"] = saveDefaultMaxBandwidth
-	}
 	ctx := experimental.ContextWithExp(r.Context(), []string{LiveMigrationFeature.Name})
-	state, err := s.BeginMigrateSave(ctx, "tcp:"+req.SinkAddr, vc.MigrateOptions{
-		Parameters:       params,
-		StringParameters: req.StringParameters,
-	})
+	state, err := s.BeginMigrateSave(ctx, "tcp:"+req.SinkAddr, saveMigrateOptions(req))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
