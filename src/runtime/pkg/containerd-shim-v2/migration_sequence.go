@@ -1261,18 +1261,33 @@ func (s *service) AbortMigration(ctx context.Context, reason string) error {
 	return nil
 }
 
-// guestClockSyncTimeout bounds the best-effort guest clock update.
-const guestClockSyncTimeout = 10 * time.Second
+// guestClockSyncTimeout bounds one guest clock update; guestClockSyncAttempts
+// and guestClockSyncGap bound the retries. Right after a handoff other calls
+// share the agent connection and may close it under this one ("ttrpc:
+// closed"), so a single attempt is not enough.
+const (
+	guestClockSyncTimeout  = 10 * time.Second
+	guestClockSyncAttempts = 5
+)
+
+var guestClockSyncGap = 2 * time.Second
 
 // syncGuestClock sets the guest's wall clock to the host's. Best-effort.
 func (s *service) syncGuestClock() {
-	ctx, cancel := context.WithTimeout(context.Background(), guestClockSyncTimeout)
-	defer cancel()
-	if err := s.sandbox.SyncGuestClock(ctx); err != nil {
-		shimLog.WithError(err).Warn("guest clock not updated after handoff; the guest keeps the time it was stopped at")
-		return
+	var err error
+	for i := 0; i < guestClockSyncAttempts; i++ {
+		if i > 0 {
+			time.Sleep(guestClockSyncGap)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), guestClockSyncTimeout)
+		err = s.sandbox.SyncGuestClock(ctx)
+		cancel()
+		if err == nil {
+			shimLog.WithField("attempt", i+1).Info("guest clock set to host time after handoff")
+			return
+		}
 	}
-	shimLog.Info("guest clock set to host time after handoff")
+	shimLog.WithError(err).Warn("guest clock not updated after handoff; the guest keeps the time it was stopped at")
 }
 
 // capsToList converts the MigrateOptions Capabilities map to the

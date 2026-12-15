@@ -1088,8 +1088,24 @@ func TestSyncGuestClockCallsTheSandbox(t *testing.T) {
 	s.syncGuestClock()
 	assert.Equal(t, int32(1), calls.Load())
 
-	// A failure is logged, never fatal.
+	prev := guestClockSyncGap
+	guestClockSyncGap = time.Millisecond
+	t.Cleanup(func() { guestClockSyncGap = prev })
+
+	// A connection closed under the call is retried until it goes through.
+	calls.Store(0)
+	mock.SyncGuestClockFunc = func() error {
+		if calls.Add(1) < 3 {
+			return errors.New("ttrpc: closed")
+		}
+		return nil
+	}
+	s.syncGuestClock()
+	assert.Equal(t, int32(3), calls.Load())
+
+	// A lasting failure is logged, never fatal, and the attempts are bounded.
+	calls.Store(0)
 	mock.SyncGuestClockFunc = func() error { calls.Add(1); return errors.New("agent unreachable") }
 	s.syncGuestClock()
-	assert.Equal(t, int32(2), calls.Load())
+	assert.Equal(t, int32(guestClockSyncAttempts), calls.Load())
 }
