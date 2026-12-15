@@ -9,6 +9,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -966,4 +968,128 @@ func TestAbortReasonSurfacesForObservability(t *testing.T) {
 	s.migrationMu.Unlock()
 	assert.Equal(t, "source timeout: no activity for 5m0s", reason,
 		"the abort cause must be recorded so /migration/status never reports mode=failed with a null lastError")
+}
+
+// savedSandboxForTest returns a service that has completed BeginMigrateSave:
+// guest paused, state streamed out, mode MigratingOut.
+func savedSandboxForTest(t *testing.T, resume func() error) *service {
+	t.Helper()
+	mock := &vcmock.Sandbox{
+		MockID:         "sb",
+		ResumeVMFunc:   resume,
+		MigrateOutFunc: func(string, vc.MigrateOptions) error { return nil },
+		GetMigrationStatusFunc: func() (vc.MigrationStatus, error) {
+			return vc.MigrationStatus{Phase: "completed"}, nil
+		},
+	}
+	s := newMigrationTestService(t, mock, "")
+	ctx, cancel := context.WithTimeout(liveMigrationCtx(), 5*time.Second)
+	defer cancel()
+	if _, err := s.BeginMigrateSave(ctx, "tcp:127.0.0.1:9999", vc.MigrateOptions{}); err != nil {
+		t.Fatalf("BeginMigrateSave: %v", err)
+	}
+	return s
+}
+
+func TestAbandonMigrateSaveResumesGuestAndReturnsToOwner(t *testing.T) {
+	var resumeCalls atomic.Int32
+	s := savedSandboxForTest(t, func() error { resumeCalls.Add(1); return nil })
+
+	if err := s.AbandonMigrateSave(context.Background()); err != nil {
+		t.Fatalf("AbandonMigrateSave: %v", err)
+	}
+	assert.Equal(t, int32(1), resumeCalls.Load(), "abandoning a save must set the guest running again")
+	assert.Equal(t, ModeOwner, s.currentMigrationMode(), "the sandbox is authoritative again")
+
+	// A second call has nothing to undo, and the guest is not resumed twice.
+	err := s.AbandonMigrateSave(context.Background())
+	assert.ErrorIs(t, err, ErrNoSaveToAbandon)
+	assert.Equal(t, int32(1), resumeCalls.Load())
+
+	// The sandbox can be saved again afterwards.
+	ctx, cancel := context.WithTimeout(liveMigrationCtx(), 5*time.Second)
+	defer cancel()
+	_, err = s.BeginMigrateSave(ctx, "tcp:127.0.0.1:9999", vc.MigrateOptions{})
+	assert.NoError(t, err, "an abandoned save must not block the next one")
+}
+
+func TestAbandonMigrateSaveRefusedWithoutFinishedSave(t *testing.T) {
+	var resumeCalls atomic.Int32
+	mock := &vcmock.Sandbox{MockID: "sb", ResumeVMFunc: func() error { resumeCalls.Add(1); return nil }}
+	s := newMigrationTestService(t, mock, "")
+
+	// Owner: no save happened.
+	assert.ErrorIs(t, s.AbandonMigrateSave(context.Background()), ErrNoSaveToAbandon)
+
+	// MigratingOut without a finished save is a live migration in flight;
+	// abandoning must not touch it.
+	if err := s.transitionMigrationMode(ModeMigratingOut); err != nil {
+		t.Fatalf("transition: %v", err)
+	}
+	assert.ErrorIs(t, s.AbandonMigrateSave(context.Background()), ErrNoSaveToAbandon)
+	assert.Equal(t, ModeMigratingOut, s.currentMigrationMode(), "a live migration is left alone")
+	assert.Equal(t, int32(0), resumeCalls.Load())
+}
+
+func TestAbandonMigrateSaveRefusedAfterFinalize(t *testing.T) {
+	var resumeCalls atomic.Int32
+	s := savedSandboxForTest(t, func() error { resumeCalls.Add(1); return nil })
+	if err := s.FinalizeMigrateSave(context.Background()); err != nil {
+		t.Fatalf("FinalizeMigrateSave: %v", err)
+	}
+
+	assert.ErrorIs(t, s.AbandonMigrateSave(context.Background()), ErrNoSaveToAbandon)
+	assert.Equal(t, ModeSaved, s.currentMigrationMode(), "a finalized save stays saved")
+	assert.Equal(t, int32(0), resumeCalls.Load(), "a finalized guest is never resumed")
+}
+
+func TestAbandonMigrateSaveKeepsSaveWhenResumeFails(t *testing.T) {
+	fail := true
+	s := savedSandboxForTest(t, func() error {
+		if fail {
+			return errors.New("QMP cont refused")
+		}
+		return nil
+	})
+
+	err := s.AbandonMigrateSave(context.Background())
+	assert.Error(t, err)
+	assert.NotErrorIs(t, err, ErrNoSaveToAbandon)
+	assert.Equal(t, ModeMigratingOut, s.currentMigrationMode(),
+		"a guest that could not be resumed stays in the finished-save state")
+
+	// The caller can still try again, or finalize.
+	fail = false
+	assert.NoError(t, s.AbandonMigrateSave(context.Background()))
+	assert.Equal(t, ModeOwner, s.currentMigrationMode())
+}
+
+func TestHandleMigrationAbandonSave(t *testing.T) {
+	s := savedSandboxForTest(t, func() error { return nil })
+
+	rec := httptest.NewRecorder()
+	s.handleMigrationAbandonSave(rec, httptest.NewRequest(http.MethodGet, MigrationAbandonSaveURL, nil))
+	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+
+	rec = httptest.NewRecorder()
+	s.handleMigrationAbandonSave(rec, httptest.NewRequest(http.MethodPost, MigrationAbandonSaveURL, nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, ModeOwner, s.currentMigrationMode())
+
+	rec = httptest.NewRecorder()
+	s.handleMigrationAbandonSave(rec, httptest.NewRequest(http.MethodPost, MigrationAbandonSaveURL, nil))
+	assert.Equal(t, http.StatusConflict, rec.Code, "nothing left to abandon")
+}
+
+func TestSyncGuestClockCallsTheSandbox(t *testing.T) {
+	var calls atomic.Int32
+	mock := &vcmock.Sandbox{MockID: "sb", SyncGuestClockFunc: func() error { calls.Add(1); return nil }}
+	s := newMigrationTestService(t, mock, "")
+	s.syncGuestClock()
+	assert.Equal(t, int32(1), calls.Load())
+
+	// A failure is logged, never fatal.
+	mock.SyncGuestClockFunc = func() error { calls.Add(1); return errors.New("agent unreachable") }
+	s.syncGuestClock()
+	assert.Equal(t, int32(2), calls.Load())
 }

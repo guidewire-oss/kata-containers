@@ -144,6 +144,11 @@ type VCSandbox interface {
 	// answers on the destination host's vsock CID.
 	CheckAgent(ctx context.Context) error
 
+	// SyncGuestClock sets the guest's wall clock to the host's current
+	// time. Used after a migration or restore handoff, during which the
+	// guest's clock did not advance.
+	SyncGuestClock(ctx context.Context) error
+
 	// PairAgentAfterMigration finalises an incoming-migration sandbox
 	// after handoff: populates the kata-agent's connection URL from
 	// the destination's vsock CID, renumbers the guest's network

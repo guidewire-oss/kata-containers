@@ -388,6 +388,11 @@ func (s *service) onMigrationComplete() error {
 		} else {
 			shimLog.WithField("elapsed", time.Since(checkStart).String()).
 				Warn("onMigrationComplete: kata-agent reachable on destination host")
+			// The guest's clock stopped while its state was in transit. For
+			// a restore from a saved snapshot that gap is as long as the
+			// guest was suspended. Off the handoff path: a slow agent must
+			// not delay the transition to owner.
+			go s.syncGuestClock()
 		}
 
 		// Per-container IO wire-up is NOT done from here. See the
@@ -957,7 +962,33 @@ func (s *service) BeginMigrateSave(ctx context.Context, sinkURI string, opts vc.
 	// then call FinalizeMigrateSave to reach ModeSaved. While in
 	// ModeMigratingOut the wait() teardown guard defers Stop+Delete, so the
 	// rootfs bind stays mounted for the capture.
+	s.saveAwaitingFinalize.Store(true)
 	return state, nil
+}
+
+// ErrNoSaveToAbandon is returned by AbandonMigrateSave when the sandbox
+// is not holding a finished save that still awaits its finalize.
+var ErrNoSaveToAbandon = errors.New("no finished save is waiting to be finalized")
+
+// AbandonMigrateSave undoes a successful BeginMigrateSave: the guest,
+// which that call left paused, runs again and the sandbox returns to
+// ModeOwner. The caller uses it when the saved state could not be stored
+// durably, so that the guest is not left frozen with nothing to restore
+// from. It is refused once the save has been finalized, and it never
+// applies to a live migration.
+func (s *service) AbandonMigrateSave(ctx context.Context) error {
+	if s.currentMigrationMode() != ModeMigratingOut || !s.saveAwaitingFinalize.CompareAndSwap(true, false) {
+		return ErrNoSaveToAbandon
+	}
+	if err := s.sandbox.ResumeVM(ctx); err != nil {
+		s.saveAwaitingFinalize.Store(true)
+		return fmt.Errorf("resume VM after abandoned save: %w", err)
+	}
+	if err := s.transitionMigrationMode(ModeOwner); err != nil {
+		return err
+	}
+	shimLog.Warn("AbandonMigrateSave: guest resumed; sandbox is owner again")
+	return nil
 }
 
 // FinalizeMigrateSave completes a BeginMigrateSave by transitioning the paused,
@@ -970,7 +1001,11 @@ func (s *service) BeginMigrateSave(ctx context.Context, sinkURI string, opts vc.
 // advanced) returns ErrInvalidMigrationTransition rather than re-running the
 // teardown hooks.
 func (s *service) FinalizeMigrateSave(ctx context.Context) error {
-	return s.transitionMigrationMode(ModeSaved)
+	if err := s.transitionMigrationMode(ModeSaved); err != nil {
+		return err
+	}
+	s.saveAwaitingFinalize.Store(false)
+	return nil
 }
 
 // armMigrateContinueGate installs a fresh channel so callers can park
@@ -1224,6 +1259,20 @@ func (s *service) AbortMigration(ctx context.Context, reason string) error {
 		return nil
 	}
 	return nil
+}
+
+// guestClockSyncTimeout bounds the best-effort guest clock update.
+const guestClockSyncTimeout = 10 * time.Second
+
+// syncGuestClock sets the guest's wall clock to the host's. Best-effort.
+func (s *service) syncGuestClock() {
+	ctx, cancel := context.WithTimeout(context.Background(), guestClockSyncTimeout)
+	defer cancel()
+	if err := s.sandbox.SyncGuestClock(ctx); err != nil {
+		shimLog.WithError(err).Warn("guest clock not updated after handoff; the guest keeps the time it was stopped at")
+		return
+	}
+	shimLog.Info("guest clock set to host time after handoff")
 }
 
 // capsToList converts the MigrateOptions Capabilities map to the

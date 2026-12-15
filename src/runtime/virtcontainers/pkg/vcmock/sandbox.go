@@ -434,6 +434,14 @@ func (s *Sandbox) ResumeVM(ctx context.Context) error {
 	return nil
 }
 
+// SyncGuestClock delegates to SyncGuestClockFunc if set.
+func (s *Sandbox) SyncGuestClock(ctx context.Context) error {
+	if s.SyncGuestClockFunc != nil {
+		return s.SyncGuestClockFunc()
+	}
+	return nil
+}
+
 // CheckAgent delegates to CheckAgentFunc if set.
 func (s *Sandbox) CheckAgent(ctx context.Context) error {
 	if s.CheckAgentFunc != nil {

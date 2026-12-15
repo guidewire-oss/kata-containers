@@ -46,7 +46,11 @@ const (
 	// /migration/save so the caller can capture the workload rootfs while it is
 	// still mounted — the ModeSaved teardown unmounts it. Synchronous: 200 on
 	// transition, 409 if the sandbox is not in a state that can advance to saved.
-	MigrationFinalizeSaveURL  = "/migration/finalize-save"
+	MigrationFinalizeSaveURL = "/migration/finalize-save"
+	// MigrationAbandonSaveURL undoes a finished /migration/save that has
+	// not been finalized: the guest runs again and the sandbox is owner.
+	// 200 on success, 409 when no finished save is waiting.
+	MigrationAbandonSaveURL   = "/migration/abandon-save"
 	MigrationInURL            = "/migration/in"
 	MigrationAbortURL         = "/migration/abort"
 	MigrationStatusURL        = "/migration/status"
@@ -469,6 +473,7 @@ func (s *service) registerMigrationAdminHandlers(m *http.ServeMux) {
 	m.HandleFunc(MigrationOutURL, s.handleMigrationOut)
 	m.HandleFunc(MigrationSaveURL, s.handleMigrationSave)
 	m.HandleFunc(MigrationFinalizeSaveURL, s.handleMigrationFinalizeSave)
+	m.HandleFunc(MigrationAbandonSaveURL, s.handleMigrationAbandonSave)
 	m.HandleFunc(MigrationAbortURL, s.handleMigrationAbort)
 	m.HandleFunc(MigrationStatusURL, s.handleMigrationStatus)
 	m.HandleFunc(MigrationTopologyURL, s.handleMigrationTopology)
@@ -988,6 +993,24 @@ func (s *service) handleMigrationFinalizeSave(w http.ResponseWriter, r *http.Req
 		// An invalid transition means the sandbox isn't in the post-save
 		// ModeMigratingOut state — a stale/duplicate call, not a server fault.
 		if errors.Is(err, ErrInvalidMigrationTransition) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+// handleMigrationAbandonSave undoes a finished, not yet finalized save
+// (see MigrationAbandonSaveURL).
+func (s *service) handleMigrationAbandonSave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := s.AbandonMigrateSave(r.Context()); err != nil {
+		if errors.Is(err, ErrNoSaveToAbandon) {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
