@@ -260,6 +260,15 @@ type service struct {
 	//                       the cleanup back to nil
 	migrationContinueCh chan struct{}
 
+	// saveAwaitingFinalize is true between a successful BeginMigrateSave
+	// and the FinalizeMigrateSave or AbandonMigrateSave that ends it. It
+	// tells a finished save (guest paused, state streamed out) apart from
+	// a live migration that is also in ModeMigratingOut.
+	saveAwaitingFinalize atomic.Bool
+	// saveEndMu serializes FinalizeMigrateSave and AbandonMigrateSave, so
+	// one save is ended exactly once and never both ways.
+	saveEndMu sync.Mutex
+
 	mu          sync.Mutex
 	eventSendMu sync.Mutex
 

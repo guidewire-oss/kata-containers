@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	osexec "os/exec"
+	goruntime "runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -46,7 +47,11 @@ const (
 	// /migration/save so the caller can capture the workload rootfs while it is
 	// still mounted — the ModeSaved teardown unmounts it. Synchronous: 200 on
 	// transition, 409 if the sandbox is not in a state that can advance to saved.
-	MigrationFinalizeSaveURL  = "/migration/finalize-save"
+	MigrationFinalizeSaveURL = "/migration/finalize-save"
+	// MigrationAbandonSaveURL undoes a finished /migration/save that has
+	// not been finalized: the guest runs again and the sandbox is owner.
+	// 200 on success, 409 when no finished save is waiting.
+	MigrationAbandonSaveURL   = "/migration/abandon-save"
 	MigrationInURL            = "/migration/in"
 	MigrationAbortURL         = "/migration/abort"
 	MigrationStatusURL        = "/migration/status"
@@ -250,6 +255,55 @@ type MigrationSaveRequest struct {
 	// StringParameters passed to MigrateOptions for string-typed QMP
 	// params. Optional.
 	StringParameters map[string]string `json:"stringParameters,omitempty"`
+
+	// SkipSharedMemory leaves guest RAM that is backed by a shared
+	// file out of the stream (QEMU's x-ignore-shared). The stream then
+	// carries device state and the few private RAM blocks only, and
+	// the caller is responsible for copying the backing files itself
+	// while the guest stays paused, and for putting them back before
+	// the restore's stream is loaded. A caller that can read those
+	// files directly can copy them on as many workers as it likes,
+	// which a single migration channel cannot. The restore side must
+	// pass the same capability to /migration/in.
+	SkipSharedMemory bool `json:"skipSharedMemory,omitempty"`
+}
+
+// migrationCapIgnoreShared is the QMP capability SkipSharedMemory maps to.
+const migrationCapIgnoreShared = "x-ignore-shared"
+
+// checkSkipSharedMemorySupported refuses SkipSharedMemory where the
+// hypervisor does not implement x-ignore-shared. The runtime's arm64
+// QEMU support leaves it out, and a save that asked for it there would
+// carry all of guest RAM in a stream the caller expects to be small.
+func checkSkipSharedMemorySupported(req MigrationSaveRequest, arch string) error {
+	if req.SkipSharedMemory && arch == "arm64" {
+		return errors.New("skipSharedMemory is not supported on arm64")
+	}
+	return nil
+}
+
+// saveMigrateOptions builds the hypervisor options for a save from its
+// request. The request's own maps are not modified.
+func saveMigrateOptions(req MigrationSaveRequest) vc.MigrateOptions {
+	params := make(map[string]uint64, len(req.Parameters)+1)
+	for k, v := range req.Parameters {
+		params[k] = v
+	}
+	if _, ok := params["max-bandwidth"]; !ok {
+		params["max-bandwidth"] = saveDefaultMaxBandwidth
+	}
+	strParams := make(map[string]string, len(req.StringParameters)+1)
+	for k, v := range req.StringParameters {
+		strParams[k] = v
+	}
+	return vc.MigrateOptions{
+		Parameters:       params,
+		StringParameters: strParams,
+		// Always stated, never left out: QEMU keeps a capability until it
+		// is turned off, so a save after one that skipped shared memory
+		// would silently leave that memory out of its stream too.
+		Capabilities: map[string]bool{migrationCapIgnoreShared: req.SkipSharedMemory},
+	}
 }
 
 // MigrationSaveResponse is the body returned by POST /migration/save.
@@ -435,6 +489,7 @@ func (s *service) registerMigrationAdminHandlers(m *http.ServeMux) {
 	m.HandleFunc(MigrationOutURL, s.handleMigrationOut)
 	m.HandleFunc(MigrationSaveURL, s.handleMigrationSave)
 	m.HandleFunc(MigrationFinalizeSaveURL, s.handleMigrationFinalizeSave)
+	m.HandleFunc(MigrationAbandonSaveURL, s.handleMigrationAbandonSave)
 	m.HandleFunc(MigrationAbortURL, s.handleMigrationAbort)
 	m.HandleFunc(MigrationStatusURL, s.handleMigrationStatus)
 	m.HandleFunc(MigrationTopologyURL, s.handleMigrationTopology)
@@ -910,7 +965,9 @@ const saveDefaultMaxBandwidth = uint64(10) << 30
 // MigrationSaveURL for semantics. Capabilities are NOT accepted from
 // the caller: multifd streams are not file-replayable and
 // pause-before-switchover is meaningless without a cutover, so the
-// save always runs on the single default migration channel.
+// save always runs on the single default migration channel. The one
+// exception is SkipSharedMemory, a named request field rather than a
+// free-form capability.
 func (s *service) handleMigrationSave(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -925,18 +982,12 @@ func (s *service) handleMigrationSave(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "sinkAddr is required", http.StatusBadRequest)
 		return
 	}
-	params := req.Parameters
-	if params == nil {
-		params = map[string]uint64{}
-	}
-	if _, ok := params["max-bandwidth"]; !ok {
-		params["max-bandwidth"] = saveDefaultMaxBandwidth
+	if err := checkSkipSharedMemorySupported(req, goruntime.GOARCH); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
 	}
 	ctx := experimental.ContextWithExp(r.Context(), []string{LiveMigrationFeature.Name})
-	state, err := s.BeginMigrateSave(ctx, "tcp:"+req.SinkAddr, vc.MigrateOptions{
-		Parameters:       params,
-		StringParameters: req.StringParameters,
-	})
+	state, err := s.BeginMigrateSave(ctx, "tcp:"+req.SinkAddr, saveMigrateOptions(req))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -962,6 +1013,24 @@ func (s *service) handleMigrationFinalizeSave(w http.ResponseWriter, r *http.Req
 		// An invalid transition means the sandbox isn't in the post-save
 		// ModeMigratingOut state — a stale/duplicate call, not a server fault.
 		if errors.Is(err, ErrInvalidMigrationTransition) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+// handleMigrationAbandonSave undoes a finished, not yet finalized save
+// (see MigrationAbandonSaveURL).
+func (s *service) handleMigrationAbandonSave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := s.AbandonMigrateSave(r.Context()); err != nil {
+		if errors.Is(err, ErrNoSaveToAbandon) {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}

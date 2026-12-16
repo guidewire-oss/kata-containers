@@ -3979,6 +3979,11 @@ func (s *Sandbox) ResumeVM(ctx context.Context) error {
 	return s.hypervisor.ResumeVM(ctx)
 }
 
+// SyncGuestClock sets the guest's wall clock to the host's current time.
+func (s *Sandbox) SyncGuestClock(ctx context.Context) error {
+	return s.agent.setGuestDateTime(ctx, time.Now())
+}
+
 // CheckAgent delegates to the kata-agent's gRPC Check RPC.
 // Returns nil when the agent server inside the guest is reachable.
 func (s *Sandbox) CheckAgent(ctx context.Context) error {

@@ -808,3 +808,47 @@ func TestMigrationTopologyEmptyListIsNoopAck(t *testing.T) {
 	// is the dest accepts the request and returns 200.
 	_ = called.Load()
 }
+
+func TestSaveMigrateOptionsDefaultsBandwidthAndKeepsOneChannel(t *testing.T) {
+	opts := saveMigrateOptions(MigrationSaveRequest{SinkAddr: "127.0.0.1:1"})
+	assert.Equal(t, saveDefaultMaxBandwidth, opts.Parameters["max-bandwidth"])
+	assert.Equal(t, map[string]bool{"x-ignore-shared": false}, opts.Capabilities,
+		"a plain save turns the capability off; QEMU would otherwise keep it from an earlier save")
+}
+
+func TestSaveMigrateOptionsKeepsCallerBandwidthAndDoesNotTouchTheRequest(t *testing.T) {
+	req := MigrationSaveRequest{
+		Parameters:       map[string]uint64{"downtime-limit": 300},
+		StringParameters: map[string]string{"multifd-compression": "none"},
+	}
+	opts := saveMigrateOptions(req)
+	assert.Equal(t, uint64(300), opts.Parameters["downtime-limit"])
+	assert.Equal(t, saveDefaultMaxBandwidth, opts.Parameters["max-bandwidth"])
+	assert.Equal(t, "none", opts.StringParameters["multifd-compression"])
+	_, mutated := req.Parameters["max-bandwidth"]
+	assert.False(t, mutated, "the default must not be written into the caller's map")
+	opts.StringParameters["multifd-compression"] = "zstd"
+	assert.Equal(t, "none", req.StringParameters["multifd-compression"], "the string map is a copy too")
+
+	opts = saveMigrateOptions(MigrationSaveRequest{Parameters: map[string]uint64{"max-bandwidth": 42}})
+	assert.Equal(t, uint64(42), opts.Parameters["max-bandwidth"])
+}
+
+func TestSaveMigrateOptionsSkipSharedMemorySetsIgnoreShared(t *testing.T) {
+	opts := saveMigrateOptions(MigrationSaveRequest{SkipSharedMemory: true})
+	assert.Equal(t, map[string]bool{"x-ignore-shared": true}, opts.Capabilities)
+}
+
+func TestSkipSharedMemoryIsRefusedOnArm64(t *testing.T) {
+	skip := MigrationSaveRequest{SkipSharedMemory: true}
+	assert.Error(t, checkSkipSharedMemorySupported(skip, "arm64"))
+	assert.NoError(t, checkSkipSharedMemorySupported(skip, "amd64"))
+	assert.NoError(t, checkSkipSharedMemorySupported(MigrationSaveRequest{}, "arm64"))
+}
+
+func TestMigrationSaveRequestDecodesSkipSharedMemory(t *testing.T) {
+	var req MigrationSaveRequest
+	err := json.Unmarshal([]byte(`{"sinkAddr":"127.0.0.1:9","skipSharedMemory":true}`), &req)
+	assert.NoError(t, err)
+	assert.True(t, req.SkipSharedMemory)
+}
