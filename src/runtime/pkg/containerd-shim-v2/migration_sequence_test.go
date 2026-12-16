@@ -1043,6 +1043,29 @@ func TestAbandonMigrateSaveRefusedAfterFinalize(t *testing.T) {
 	assert.Equal(t, int32(0), resumeCalls.Load(), "a finalized guest is never resumed")
 }
 
+func TestAbandonAndFinalizeEndASaveExactlyOnce(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		var resumeCalls atomic.Int32
+		s := savedSandboxForTest(t, func() error { resumeCalls.Add(1); return nil })
+		var wg sync.WaitGroup
+		var abandonErr, finalizeErr error
+		wg.Add(2)
+		go func() { defer wg.Done(); abandonErr = s.AbandonMigrateSave(context.Background()) }()
+		go func() { defer wg.Done(); finalizeErr = s.FinalizeMigrateSave(context.Background()) }()
+		wg.Wait()
+
+		if abandonErr == nil {
+			assert.Error(t, finalizeErr, "a save that was abandoned cannot also be finalized")
+			assert.Equal(t, ModeOwner, s.currentMigrationMode())
+			assert.Equal(t, int32(1), resumeCalls.Load())
+		} else {
+			assert.NoError(t, finalizeErr)
+			assert.Equal(t, ModeSaved, s.currentMigrationMode())
+			assert.Equal(t, int32(0), resumeCalls.Load(), "a finalized guest is never resumed")
+		}
+	}
+}
+
 func TestAbandonMigrateSaveKeepsSaveWhenResumeFails(t *testing.T) {
 	fail := true
 	s := savedSandboxForTest(t, func() error {

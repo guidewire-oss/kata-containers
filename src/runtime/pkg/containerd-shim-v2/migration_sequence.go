@@ -388,12 +388,14 @@ func (s *service) onMigrationComplete() error {
 		} else {
 			shimLog.WithField("elapsed", time.Since(checkStart).String()).
 				Warn("onMigrationComplete: kata-agent reachable on destination host")
-			// The guest's clock stopped while its state was in transit. For
-			// a restore from a saved snapshot that gap is as long as the
-			// guest was suspended. Off the handoff path: a slow agent must
-			// not delay the transition to owner.
-			go s.syncGuestClock()
 		}
+		// The guest's clock stopped while its state was in transit. For
+		// a restore from a saved snapshot that gap is as long as the
+		// guest was suspended. Off the handoff path: a slow agent must
+		// not delay the transition to owner. It runs whether or not the
+		// probe above answered; its own retries cover an agent that is
+		// only briefly unreachable.
+		go s.syncGuestClock()
 
 		// Per-container IO wire-up is NOT done from here. See the
 		// renumber-guest + share-workload-rootfs pattern: the
@@ -754,6 +756,16 @@ func (s *service) BeginMigrateOut(ctx context.Context, destSocketPath, dataHostH
 	if !IsLiveMigrationEnabled(ctx) {
 		return ErrLiveMigrationDisabled
 	}
+	// A sandbox restored from a snapshot that skipped shared memory, or
+	// whose skipping save was abandoned, still has x-ignore-shared on in
+	// QEMU. Unless the caller asks for it, turn it off: a live migration
+	// that left guest RAM out would hand over an empty guest.
+	if _, stated := opts.Capabilities[migrationCapIgnoreShared]; !stated {
+		if opts.Capabilities == nil {
+			opts.Capabilities = map[string]bool{}
+		}
+		opts.Capabilities[migrationCapIgnoreShared] = false
+	}
 	migTrace("BeginMigrateOut: start dest=%s dataHostHint=%s caps=%v params=%v strParams=%v", destSocketPath, dataHostHint, opts.Capabilities, opts.Parameters, opts.StringParameters)
 	if err := s.transitionMigrationMode(ModeMigratingOut); err != nil {
 		migTrace("BeginMigrateOut: transition->MigratingOut FAILED: %v", err)
@@ -977,6 +989,8 @@ var ErrNoSaveToAbandon = errors.New("no finished save is waiting to be finalized
 // from. It is refused once the save has been finalized, and it never
 // applies to a live migration.
 func (s *service) AbandonMigrateSave(ctx context.Context) error {
+	s.saveEndMu.Lock()
+	defer s.saveEndMu.Unlock()
 	if s.currentMigrationMode() != ModeMigratingOut || !s.saveAwaitingFinalize.CompareAndSwap(true, false) {
 		return ErrNoSaveToAbandon
 	}
@@ -1001,6 +1015,8 @@ func (s *service) AbandonMigrateSave(ctx context.Context) error {
 // advanced) returns ErrInvalidMigrationTransition rather than re-running the
 // teardown hooks.
 func (s *service) FinalizeMigrateSave(ctx context.Context) error {
+	s.saveEndMu.Lock()
+	defer s.saveEndMu.Unlock()
 	if err := s.transitionMigrationMode(ModeSaved); err != nil {
 		return err
 	}

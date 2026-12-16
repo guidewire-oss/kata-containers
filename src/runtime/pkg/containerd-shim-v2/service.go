@@ -265,6 +265,9 @@ type service struct {
 	// tells a finished save (guest paused, state streamed out) apart from
 	// a live migration that is also in ModeMigratingOut.
 	saveAwaitingFinalize atomic.Bool
+	// saveEndMu serializes FinalizeMigrateSave and AbandonMigrateSave, so
+	// one save is ended exactly once and never both ways.
+	saveEndMu sync.Mutex
 
 	mu          sync.Mutex
 	eventSendMu sync.Mutex

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	osexec "os/exec"
+	goruntime "runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -270,6 +271,17 @@ type MigrationSaveRequest struct {
 // migrationCapIgnoreShared is the QMP capability SkipSharedMemory maps to.
 const migrationCapIgnoreShared = "x-ignore-shared"
 
+// checkSkipSharedMemorySupported refuses SkipSharedMemory where the
+// hypervisor does not implement x-ignore-shared. The runtime's arm64
+// QEMU support leaves it out, and a save that asked for it there would
+// carry all of guest RAM in a stream the caller expects to be small.
+func checkSkipSharedMemorySupported(req MigrationSaveRequest, arch string) error {
+	if req.SkipSharedMemory && arch == "arm64" {
+		return errors.New("skipSharedMemory is not supported on arm64")
+	}
+	return nil
+}
+
 // saveMigrateOptions builds the hypervisor options for a save from its
 // request. The request's own maps are not modified.
 func saveMigrateOptions(req MigrationSaveRequest) vc.MigrateOptions {
@@ -280,14 +292,18 @@ func saveMigrateOptions(req MigrationSaveRequest) vc.MigrateOptions {
 	if _, ok := params["max-bandwidth"]; !ok {
 		params["max-bandwidth"] = saveDefaultMaxBandwidth
 	}
-	opts := vc.MigrateOptions{
+	strParams := make(map[string]string, len(req.StringParameters)+1)
+	for k, v := range req.StringParameters {
+		strParams[k] = v
+	}
+	return vc.MigrateOptions{
 		Parameters:       params,
-		StringParameters: req.StringParameters,
+		StringParameters: strParams,
+		// Always stated, never left out: QEMU keeps a capability until it
+		// is turned off, so a save after one that skipped shared memory
+		// would silently leave that memory out of its stream too.
+		Capabilities: map[string]bool{migrationCapIgnoreShared: req.SkipSharedMemory},
 	}
-	if req.SkipSharedMemory {
-		opts.Capabilities = map[string]bool{migrationCapIgnoreShared: true}
-	}
-	return opts
 }
 
 // MigrationSaveResponse is the body returned by POST /migration/save.
@@ -964,6 +980,10 @@ func (s *service) handleMigrationSave(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.SinkAddr == "" {
 		http.Error(w, "sinkAddr is required", http.StatusBadRequest)
+		return
+	}
+	if err := checkSkipSharedMemorySupported(req, goruntime.GOARCH); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	ctx := experimental.ContextWithExp(r.Context(), []string{LiveMigrationFeature.Name})
