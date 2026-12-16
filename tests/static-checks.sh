@@ -292,8 +292,10 @@ static_check_go_arch_specific()
 		linter_version=$(get_test_version "languages.golangci-lint.version")
 
 		info "Forcing ${linter} version ${linter_version}"
-		# shellcheck disable=SC2046
-		curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b "$(go env GOPATH)/bin" "v${linter_version}"
+		# Built from source with the Go in use: a prebuilt release refuses
+		# a module that targets a newer Go than it was built with, and the
+		# upstream install script fails its checksum step on recent releases.
+		GOBIN="$(go env GOPATH)/bin" go install "${linter_url}/v2/cmd/${linter}@v${linter_version}"
 		command -v "${linter}" &>/dev/null || \
 			die "${linter} command not found. Ensure that \"\$GOPATH/bin\" is in your \$PATH."
 	fi
