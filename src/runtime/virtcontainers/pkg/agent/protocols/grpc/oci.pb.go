@@ -2371,7 +2371,6 @@ type LinuxSyscall struct {
 	Names  []string `protobuf:"bytes,1,rep,name=Names,proto3" json:"Names,omitempty"`
 	Action string   `protobuf:"bytes,2,opt,name=Action,proto3" json:"Action,omitempty"`
 	// Types that are assignable to ErrnoRet:
-	//
 	//	*LinuxSyscall_Errnoret
 	ErrnoRet isLinuxSyscall_ErrnoRet `protobuf_oneof:"ErrnoRet"`
 	Args     []*LinuxSeccompArg      `protobuf:"bytes,4,rep,name=Args,proto3" json:"Args,omitempty"`
