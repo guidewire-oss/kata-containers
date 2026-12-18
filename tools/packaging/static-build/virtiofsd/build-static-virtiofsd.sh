@@ -27,6 +27,14 @@ virtiofsd_zip_sha256="${virtiofsd_zip_sha256:-}"
 
 [[ -d "virtiofsd" ]] && rm -r virtiofsd
 
+# Patches carried on top of the pinned virtiofsd release. When there are
+# any, the released binary is not what we ship, so always build from source.
+patches_dir="${script_dir}/patches"
+
+virtiofsd_patches() {
+	find "${patches_dir}" -maxdepth 1 -name '*.patch' 2>/dev/null | sort
+}
+
 pull_virtiofsd_released_binary() {
 	if [[ -z "${virtiofsd_zip}" ]]; then
 		info "failed to get virtiofsd binary URL"
@@ -35,6 +43,10 @@ pull_virtiofsd_released_binary() {
 
 	if [[ "${ARCH}" != "x86_64" ]]; then
 		info "Only x86_64 binaries are distributed as part of the virtiofsd releases" && return 1
+	fi
+
+	if [[ -n "$(virtiofsd_patches)" ]]; then
+		info "Patches found in ${patches_dir}, not using the released binary" && return 1
 	fi
 
 	info "Download virtiofsd version: ${virtiofsd_version}"
@@ -62,6 +74,13 @@ build_virtiofsd_from_source() {
 	pushd virtiofsd
 
 	git reset --hard "${virtiofsd_version}"
+
+	local patch
+	while IFS= read -r patch; do
+		[[ -n "${patch}" ]] || continue
+		info "Apply $(basename "${patch}")"
+		git apply --verbose "${patch}" || die "failed to apply ${patch}"
+	done < <(virtiofsd_patches)
 
 	# shellcheck disable=SC2154
 	export RUSTFLAGS='-C target-feature=+crt-static'"${EXTRA_RUST_FLAGS}"
