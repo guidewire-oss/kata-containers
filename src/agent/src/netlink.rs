@@ -556,6 +556,16 @@ impl Handle {
                     "name" => iface.name.as_str(),
                     "hwaddr" => iface.hwAddr.as_str(),
                 );
+                // The neighbour entries can still be the ones the guest
+                // learnt before it moved, so clear them as the full path
+                // does. This does not touch the link state.
+                if let Err(e) = self.flush_link_neighbors(link_index).await {
+                    return Err(anyhow!(
+                        "update_interface: flush_link_neighbors on ifindex={} failed: {:?}",
+                        link_index,
+                        e
+                    ));
+                }
                 return Ok(());
             }
         }
@@ -1556,7 +1566,6 @@ fn parse_mac_address(addr: &str) -> Result<[u8; 6]> {
     Ok(arr)
 }
 
-/// Wraps external type with the local one, so we can implement various extensions and type conversions.
 /// True when a link already carries exactly what an UpdateInterface request
 /// asks for, so applying the request again would change nothing.
 ///
@@ -1614,6 +1623,7 @@ fn interface_already_matches(
     })
 }
 
+/// Wraps external type with the local one, so we can implement various extensions and type conversions.
 struct Link(LinkMessage);
 
 impl Link {
