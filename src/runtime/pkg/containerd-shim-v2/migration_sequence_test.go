@@ -764,6 +764,42 @@ func TestParseIncomingMigrateOptions(t *testing.T) {
 		assert.Nil(t, opts.Capabilities)
 		assert.Nil(t, opts.Parameters)
 	})
+
+	t.Run("zero-page-skip-holes true sets the capability and nothing else", func(t *testing.T) {
+		opts := parseIncomingMigrateOptions(map[string]string{
+			annotations.MigrationZeroPageSkipHoles: "true",
+		})
+		assert.Equal(t, map[string]bool{"x-zero-page-skip-holes": true}, opts.Capabilities)
+		assert.Nil(t, opts.Parameters)
+		assert.Nil(t, opts.StringParameters)
+	})
+
+	t.Run("zero-page-skip-holes false leaves the capability out", func(t *testing.T) {
+		opts := parseIncomingMigrateOptions(map[string]string{
+			annotations.MigrationZeroPageSkipHoles: "false",
+		})
+		assert.Nil(t, opts.Capabilities,
+			"a QEMU without the capability must not be asked about it")
+	})
+
+	t.Run("malformed zero-page-skip-holes is ignored (degrades to off)", func(t *testing.T) {
+		opts := parseIncomingMigrateOptions(map[string]string{
+			annotations.MigrationZeroPageSkipHoles: "yes-please",
+		})
+		assert.Nil(t, opts.Capabilities)
+	})
+
+	t.Run("zero-page-skip-holes combines with multifd", func(t *testing.T) {
+		opts := parseIncomingMigrateOptions(map[string]string{
+			annotations.MigrationMultifdChannels:   "4",
+			annotations.MigrationZeroPageSkipHoles: "1",
+		})
+		assert.Equal(t, map[string]bool{
+			"multifd":                true,
+			"x-zero-page-skip-holes": true,
+		}, opts.Capabilities)
+		assert.Equal(t, uint64(4), opts.Parameters["multifd-channels"])
+	})
 }
 
 func TestBeginMigrateSaveRequiresFeatureFlag(t *testing.T) {

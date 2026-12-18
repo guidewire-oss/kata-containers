@@ -79,6 +79,12 @@ func (b *pollBackoff) reset(initial time.Duration) {
 	b.next = initial
 }
 
+// migrationCapZeroPageSkipHoles is the QEMU migration capability added
+// by the patch in tools/packaging/qemu/patches: on the destination, a
+// zero page that lies in a hole of the file backing shared guest memory
+// is left untouched instead of being read.
+const migrationCapZeroPageSkipHoles = "x-zero-page-skip-holes"
+
 // parseIncomingMigrateOptions builds a MigrateOptions from the OCI
 // annotation map of an incoming-migration destination pod. The
 // returned struct is safe to pass directly into BeginMigrateIncoming;
@@ -91,6 +97,8 @@ func (b *pollBackoff) reset(initial time.Duration) {
 //	migration_multifd_channels    -> enables multifd, sets channel count
 //	migration_multifd_compression -> multifd compressor (zstd/zlib/...)
 //	migration_multifd_zstd_level  -> zstd compression level
+//	migration_zero_page_skip_holes -> do not touch zero pages that sit
+//	                                  in a hole of shared guest memory
 //
 // The matching source-side values arrive through the orchestrator's
 // /migration/out request body (Capabilities, Parameters,
@@ -135,6 +143,24 @@ func parseIncomingMigrateOptions(ann map[string]string) vc.MigrateOptions {
 				"annotation": annotations.MigrationMultifdZstdLevel,
 				"value":      raw,
 			}).Warn("parseIncomingMigrateOptions: invalid multifd zstd level; ignoring")
+		}
+	}
+	// Destination-only: the source does not need to know. A value that
+	// strconv.ParseBool reads as true ("true", "1") sets the capability;
+	// one it reads as false leaves it out rather than sending
+	// state=false, so a QEMU that lacks the capability is not asked
+	// about it. Anything else is logged and ignored.
+	if raw := ann[annotations.MigrationZeroPageSkipHoles]; raw != "" {
+		if on, err := strconv.ParseBool(raw); err != nil {
+			shimLog.WithFields(map[string]interface{}{
+				"annotation": annotations.MigrationZeroPageSkipHoles,
+				"value":      raw,
+			}).Warn("parseIncomingMigrateOptions: invalid zero page skip holes value; ignoring")
+		} else if on {
+			if opts.Capabilities == nil {
+				opts.Capabilities = map[string]bool{}
+			}
+			opts.Capabilities[migrationCapZeroPageSkipHoles] = true
 		}
 	}
 	return opts

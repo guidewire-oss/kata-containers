@@ -343,6 +343,20 @@ const (
 	// is opts.Parameters["multifd-zstd-level"]. Optional.
 	MigrationMultifdZstdLevel = kataAnnotRuntimePrefix + "migration_multifd_zstd_level"
 
+	// MigrationZeroPageSkipHoles asks the destination shim to set
+	// QEMU's x-zero-page-skip-holes capability, which makes the
+	// incoming side leave a zero page untouched when it falls into a
+	// hole of the file behind shared guest memory. Without it every
+	// zero page is read, and with shared memory that read allocates
+	// the page, so an incoming guest ends up with all of its RAM
+	// resident. Destination only: the source needs nothing. The
+	// capability comes from a patch carried in
+	// tools/packaging/qemu/patches; a QEMU without it refuses the
+	// capability and the incoming migration fails, so set this only
+	// with a QEMU built from this tree. QEMU ignores it while multifd
+	// is on. Value is a boolean ("true"/"false"); absent = off.
+	MigrationZeroPageSkipHoles = kataAnnotRuntimePrefix + "migration_zero_page_skip_holes"
+
 	// Experimental is a sandbox annotation that determines if experimental features enabled.
 	Experimental = kataAnnotRuntimePrefix + "experimental"
 

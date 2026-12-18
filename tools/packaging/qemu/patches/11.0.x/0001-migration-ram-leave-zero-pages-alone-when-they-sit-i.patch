@@ -1,0 +1,303 @@
+From 2074dc22863838fc7ba0bb5ebf08053c0c42d47d Mon Sep 17 00:00:00 2001
+From: Anoop Gopalakrishnan <anoop2811@aol.in>
+Date: Fri, 18 Dec 2026 09:51:41 +0000
+Subject: [PATCH] migration/ram: leave zero pages alone when they sit in a file
+ hole
+
+On the destination, every zero page record on the main channel goes
+through ram_handle_zero(), which reads the page to see whether it needs
+clearing. With guest RAM that is a shared mapping of a shmem file
+(memfd, memory-backend-file on tmpfs, anything vhost-user needs), a read
+of a page that was never written is not free: shmem allocates a page,
+zeroes it and maps it. A guest restored from a stream therefore ends up
+with all of its RAM resident and pays one page fault per page, however
+little of it the guest had used.
+
+Add the x-zero-page-skip-holes capability. When it is set on the
+destination, a zero page record is dropped without touching the page if
+lseek(SEEK_DATA) says the page lies in a hole of the backing file. A
+hole reads as zeros through a shared mapping, so nothing is assumed
+about the block being fresh: a page written earlier, by this stream or
+by anything else that set up the destination, is data and is handled as
+before. So is every block that is not a shared file mapping with pages
+of the host page size.
+
+The hole found by one lseek() is remembered for the run of zero page
+records that follows, and forgotten at any other record and at the
+loop's periodic yield. Nothing else writes guest RAM during such a run:
+the incoming VM is stopped, and the setups with a second writer
+(multifd, postcopy, COLO) do not take this path.
+
+The capability is refused together with postcopy-ram, which needs
+received pages populated, and with x-colo, which loads into a cache. It
+does nothing when multifd is on: multifd skips zero pages it has not
+received before by itself, and its threads write behind the main
+channel's back.
+
+Signed-off-by: Anoop Gopalakrishnan <anoop2811@aol.in>
+---
+ migration/options.c |  26 +++++++++++
+ migration/options.h |   1 +
+ migration/ram.c     | 106 +++++++++++++++++++++++++++++++++++++++++++-
+ qapi/migration.json |  17 ++++++-
+ 4 files changed, 146 insertions(+), 4 deletions(-)
+
+diff --git a/migration/options.c b/migration/options.c
+index 68441f0..37941de 100644
+--- a/migration/options.c
++++ b/migration/options.c
+@@ -210,6 +210,8 @@ const Property migration_properties[] = {
+     DEFINE_PROP_MIG_CAP("mapped-ram", MIGRATION_CAPABILITY_MAPPED_RAM),
+     DEFINE_PROP_MIG_CAP("x-ignore-shared",
+                         MIGRATION_CAPABILITY_X_IGNORE_SHARED),
++    DEFINE_PROP_MIG_CAP("x-zero-page-skip-holes",
++                        MIGRATION_CAPABILITY_X_ZERO_PAGE_SKIP_HOLES),
+ };
+ const size_t migration_properties_count = ARRAY_SIZE(migration_properties);
+ 
+@@ -350,6 +352,13 @@ bool migrate_ignore_shared(void)
+     return s->capabilities[MIGRATION_CAPABILITY_X_IGNORE_SHARED];
+ }
+ 
++bool migrate_zero_page_skip_holes(void)
++{
++    MigrationState *s = migrate_get_current();
++
++    return s->capabilities[MIGRATION_CAPABILITY_X_ZERO_PAGE_SKIP_HOLES];
++}
++
+ bool migrate_late_block_activate(void)
+ {
+     MigrationState *s = migrate_get_current();
+@@ -599,6 +608,23 @@ bool migrate_caps_check(bool *old_caps, bool *new_caps, Error **errp)
+     }
+ #endif
+ 
++    if (new_caps[MIGRATION_CAPABILITY_X_ZERO_PAGE_SKIP_HOLES]) {
++        /*
++         * Postcopy needs every received page populated, and COLO loads
++         * into a cache that is not the block's backing file.
++         */
++        if (new_caps[MIGRATION_CAPABILITY_POSTCOPY_RAM]) {
++            error_setg(errp, "Capability 'x-zero-page-skip-holes' is not "
++                             "compatible with 'postcopy-ram'");
++            return false;
++        }
++        if (new_caps[MIGRATION_CAPABILITY_X_COLO]) {
++            error_setg(errp, "Capability 'x-zero-page-skip-holes' is not "
++                             "compatible with 'x-colo'");
++            return false;
++        }
++    }
++
+     if (new_caps[MIGRATION_CAPABILITY_POSTCOPY_RAM]) {
+         /* This check is reasonably expensive, so only when it's being
+          * set the first time, also it's only the destination that needs
+diff --git a/migration/options.h b/migration/options.h
+index b502871..a04b519 100644
+--- a/migration/options.h
++++ b/migration/options.h
+@@ -31,6 +31,7 @@ bool migrate_dirty_bitmaps(void);
+ bool migrate_events(void);
+ bool migrate_mapped_ram(void);
+ bool migrate_ignore_shared(void);
++bool migrate_zero_page_skip_holes(void);
+ bool migrate_late_block_activate(void);
+ bool migrate_multifd(void);
+ bool migrate_pause_before_switchover(void);
+diff --git a/migration/ram.c b/migration/ram.c
+index 979751f..0b93404 100644
+--- a/migration/ram.c
++++ b/migration/ram.c
+@@ -3641,6 +3641,85 @@ void ram_handle_zero(void *host, uint64_t size)
+     }
+ }
+ 
++/*
++ * A run of pages of one RAMBlock known to sit in a hole of the file
++ * backing it, as [start, end) offsets into the block.  rb is NULL when
++ * nothing is known.
++ */
++typedef struct {
++    RAMBlock *rb;
++    ram_addr_t start;
++    ram_addr_t end;
++} RAMLoadHole;
++
++/**
++ * ram_load_zero_in_hole: tell whether a zero page needs no handling
++ *
++ * Returns true if the target page at @offset of @rb lies in a hole of
++ * the file backing the block.  The block is a shared mapping of that
++ * file, so a hole reads as zeros through the mapping and the page can
++ * be left alone: reading it, as ram_handle_zero() does, would make
++ * shmem allocate and zero a page for it.
++ *
++ * Nothing is assumed about who wrote to the block before: any write
++ * through a shared mapping turns the page into data, which
++ * lseek(SEEK_DATA) reports.  Returns false whenever the question can
++ * not be answered, so the caller falls back to ram_handle_zero().
++ *
++ * @rb: RAMBlock the page belongs to
++ * @offset: offset of the page in the block
++ * @hole: hole found by an earlier call, updated on success
++ */
++static bool ram_load_zero_in_hole(RAMBlock *rb, ram_addr_t offset,
++                                  RAMLoadHole *hole)
++{
++#ifdef SEEK_DATA
++    off_t pos, data;
++    ram_addr_t end;
++
++    if (hole->rb == rb && offset >= hole->start &&
++        offset + TARGET_PAGE_SIZE <= hole->end) {
++        return true;
++    }
++
++    /*
++     * Only a shared mapping shows the file as it is: a private one may
++     * hold pages the file knows nothing about.  Huge pages are left out
++     * because hugetlbfs has no hole reporting worth relying on.
++     */
++    if (rb->fd < 0 || !qemu_ram_is_shared(rb) ||
++        (rb->flags & RAM_GUEST_MEMFD) ||
++        qemu_ram_pagesize(rb) != qemu_real_host_page_size()) {
++        return false;
++    }
++
++    pos = rb->fd_offset + offset;
++    data = lseek(rb->fd, pos, SEEK_DATA);
++    if (data < 0) {
++        if (errno != ENXIO) {
++            return false;
++        }
++        /* No data from here to the end of the file. */
++        data = rb->fd_offset + rb->used_length;
++    }
++    if (data < pos + TARGET_PAGE_SIZE) {
++        return false;
++    }
++
++    end = MIN(data - rb->fd_offset, rb->used_length);
++    if (end < offset + TARGET_PAGE_SIZE) {
++        return false;
++    }
++
++    hole->rb = rb;
++    hole->start = offset;
++    hole->end = end;
++    return true;
++#else
++    return false;
++#endif
++}
++
+ static void colo_init_ram_state(void)
+ {
+     Error *local_err = NULL;
+@@ -4313,6 +4392,16 @@ static int ram_load_precopy(QEMUFile *f)
+ {
+     MigrationIncomingState *mis = migration_incoming_get_current();
+     int flags = 0, ret = 0, invalid_flags = 0, i = 0;
++    /*
++     * COLO loads into a cache and postcopy wants every received page
++     * populated; the capability check refuses both, so testing them
++     * here is only a second line of defence.  With multifd the receive
++     * threads write pages behind this loop's back, and multifd has its
++     * own zero page handling anyway.
++     */
++    bool skip_holes = migrate_zero_page_skip_holes() && !migrate_colo() &&
++                      !migrate_postcopy_ram() && !migrate_multifd();
++    RAMLoadHole hole = { .rb = NULL };
+ 
+     if (migrate_mapped_ram()) {
+         invalid_flags |= (RAM_SAVE_FLAG_HOOK | RAM_SAVE_FLAG_MULTIFD_FLUSH |
+@@ -4322,6 +4411,7 @@ static int ram_load_precopy(QEMUFile *f)
+ 
+     while (!ret && !(flags & RAM_SAVE_FLAG_EOS)) {
+         ram_addr_t addr;
++        RAMBlock *block = NULL;
+         void *host = NULL, *host_bak = NULL;
+         uint8_t ch;
+ 
+@@ -4333,6 +4423,8 @@ static int ram_load_precopy(QEMUFile *f)
+             aio_co_schedule(qemu_get_current_aio_context(),
+                             qemu_coroutine_self());
+             qemu_coroutine_yield();
++            /* Whatever ran meanwhile may have written to guest memory. */
++            hole.rb = NULL;
+         }
+         i++;
+ 
+@@ -4355,8 +4447,7 @@ static int ram_load_precopy(QEMUFile *f)
+ 
+         if (flags & (RAM_SAVE_FLAG_ZERO | RAM_SAVE_FLAG_PAGE |
+                      RAM_SAVE_FLAG_XBZRLE)) {
+-            RAMBlock *block = ram_block_from_stream(mis, f, flags,
+-                                                    RAM_CHANNEL_PRECOPY);
++            block = ram_block_from_stream(mis, f, flags, RAM_CHANNEL_PRECOPY);
+ 
+             host = host_from_ram_block_offset(block, addr);
+             /*
+@@ -4394,6 +4485,14 @@ static int ram_load_precopy(QEMUFile *f)
+             trace_ram_load_loop(block->idstr, (uint64_t)addr, flags, host);
+         }
+ 
++        /*
++         * A known hole only outlives a run of zero pages: any other
++         * record may write to guest memory or resize a block.
++         */
++        if ((flags & ~RAM_SAVE_FLAG_CONTINUE) != RAM_SAVE_FLAG_ZERO) {
++            hole.rb = NULL;
++        }
++
+         switch (flags & ~RAM_SAVE_FLAG_CONTINUE) {
+         case RAM_SAVE_FLAG_MEM_SIZE:
+             ret = parse_ramblocks(f, addr);
+@@ -4416,6 +4515,9 @@ static int ram_load_precopy(QEMUFile *f)
+                 ret = -EINVAL;
+                 break;
+             }
++            if (skip_holes && ram_load_zero_in_hole(block, addr, &hole)) {
++                break;
++            }
+             ram_handle_zero(host, TARGET_PAGE_SIZE);
+             break;
+ 
+diff --git a/qapi/migration.json b/qapi/migration.json
+index 7134d4c..c770715 100644
+--- a/qapi/migration.json
++++ b/qapi/migration.json
+@@ -523,9 +523,20 @@
+ #     each RAM page.  Requires a migration URI that supports seeking,
+ #     such as a file.  (since 9.0)
+ #
++# @x-zero-page-skip-holes: If enabled on the destination, a zero page
++#     received on the main migration channel is not written, nor read,
++#     when it falls into a hole of the file that backs a shared RAM
++#     block.  A hole already reads as zeros, and leaving it alone
++#     keeps the destination from allocating memory for pages the
++#     guest never used.  Has no effect on the source, on RAM that is
++#     not shared and file-backed, on huge pages, or while multifd is
++#     enabled.  Not compatible with postcopy-ram and x-colo.
++#     (since 11.0)
++#
+ # Features:
+ #
+-# @unstable: Members @x-colo and @x-ignore-shared are experimental.
++# @unstable: Members @x-colo, @x-ignore-shared and
++#     @x-zero-page-skip-holes are experimental.
+ #
+ # Since: 1.2
+ ##
+@@ -539,7 +550,9 @@
+            { 'name': 'x-ignore-shared', 'features': [ 'unstable' ] },
+            'validate-uuid', 'background-snapshot',
+            'zero-copy-send', 'postcopy-preempt', 'switchover-ack',
+-           'dirty-limit', 'mapped-ram'] }
++           'dirty-limit', 'mapped-ram',
++           { 'name': 'x-zero-page-skip-holes',
++             'features': [ 'unstable' ] }] }
+ 
+ ##
+ # @MigrationCapabilityStatus:

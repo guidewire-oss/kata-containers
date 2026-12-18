@@ -237,7 +237,7 @@ DEFBRIDGES := 1
 # orchestrator repository.
 # reclaim_guest_freed_memory and virtio_fs_cache are per-pod hypervisor knobs the
 # same controller stamps for free-page reporting and the virtio-fs cache mode.
-DEFENABLEANNOTATIONS := [\"enable_iommu\", \"kernel_params\", \"kernel_verity_params\", \"migration_incoming_uri\", \"migration_source_sandbox_id\", \"migration_source_qemu_uuid\", \"migration_multifd_channels\", \"migration_multifd_compression\", \"migration_multifd_zstd_level\", \"reclaim_guest_freed_memory\", \"virtio_fs_cache\"]
+DEFENABLEANNOTATIONS := [\"enable_iommu\", \"kernel_params\", \"kernel_verity_params\", \"migration_incoming_uri\", \"migration_source_sandbox_id\", \"migration_source_qemu_uuid\", \"migration_multifd_channels\", \"migration_multifd_compression\", \"migration_multifd_zstd_level\", \"migration_zero_page_skip_holes\", \"reclaim_guest_freed_memory\", \"virtio_fs_cache\"]
 DEFENABLEANNOTATIONS_COCO := [\"enable_iommu\", \"kernel_params\", \"kernel_verity_params\", \"default_vcpus\", \"default_memory\", \"cc_init_data\"]
 DEFDISABLEGUESTSECCOMP := true
 # Fork hold: upstream 4.0 defaults this to true (emptyDir shared from the host
