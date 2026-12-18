@@ -510,11 +510,6 @@ impl Handle {
         };
         let link_index = link.index();
 
-        // Bring down interface if it is UP
-        if link.is_up() {
-            self.enable_link(link.index(), false).await?;
-        }
-
         // Get whether the network stack has ipv6 enabled or disabled.
         let supports_ipv6_all = fs::read_to_string("/proc/sys/net/ipv6/conf/all/disable_ipv6")
             .map(|s| s.trim() == "0")
@@ -524,6 +519,51 @@ impl Handle {
                 .map(|s| s.trim() == "0")
                 .unwrap_or(false);
         let supports_ipv6 = supports_ipv6_default || supports_ipv6_all;
+
+        // A repeated request must not touch the link. The steps below take
+        // the link down and up again, which drops its routes and briefly
+        // cuts the workload off; after a live migration or a restore the
+        // runtime can send the same request more than once, and a second
+        // down/up straight after the first has left the guest unable to
+        // answer any further request. When the link already carries exactly
+        // what is asked for, there is nothing to do.
+        if let Ok(addrs) = self
+            .list_addresses(AddressFilter::LinkIndex(link_index))
+            .await
+        {
+            let current: Vec<(IpAddr, u8)> = addrs
+                .iter()
+                .filter_map(|a| {
+                    IpAddr::from_str(&a.address())
+                        .ok()
+                        .map(|ip| (ip, a.prefix()))
+                })
+                .collect();
+            if current.len() == addrs.len()
+                && interface_already_matches(
+                    link.is_up(),
+                    &link.name(),
+                    link.mtu(),
+                    link.is_noarp(),
+                    &current,
+                    iface,
+                    supports_ipv6,
+                )
+            {
+                info!(
+                    sl(),
+                    "update_interface: link already matches the request; nothing to change";
+                    "name" => iface.name.as_str(),
+                    "hwaddr" => iface.hwAddr.as_str(),
+                );
+                return Ok(());
+            }
+        }
+
+        // Bring down interface if it is UP
+        if link.is_up() {
+            self.enable_link(link.index(), false).await?;
+        }
 
         // Add new ip addresses from request
         for ip_address in &iface.IPAddresses {
@@ -1517,6 +1557,63 @@ fn parse_mac_address(addr: &str) -> Result<[u8; 6]> {
 }
 
 /// Wraps external type with the local one, so we can implement various extensions and type conversions.
+/// True when a link already carries exactly what an UpdateInterface request
+/// asks for, so applying the request again would change nothing.
+///
+/// `current` is every address on the link. An address the request does not
+/// name counts as "nothing to do" only when `update_interface` would leave it
+/// alone anyway: an IPv6 link-local address, or any IPv6 address when the
+/// guest has IPv6 disabled. A request that names no usable address never
+/// matches, so an empty request still takes the normal path.
+fn interface_already_matches(
+    link_up: bool,
+    link_name: &str,
+    link_mtu: Option<u64>,
+    link_noarp: bool,
+    current: &[(IpAddr, u8)],
+    iface: &Interface,
+    supports_ipv6: bool,
+) -> bool {
+    if !link_up || link_name != iface.name || link_mtu != Some(iface.mtu) {
+        return false;
+    }
+    if link_noarp != (iface.raw_flags & libc::IFF_NOARP as u32 != 0) {
+        return false;
+    }
+
+    let mut wanted: Vec<(IpAddr, u8)> = Vec::new();
+    for ip_address in &iface.IPAddresses {
+        let (ip, mask) = match (
+            IpAddr::from_str(ip_address.address()),
+            ip_address.mask().parse::<u8>(),
+        ) {
+            (Ok(ip), Ok(mask)) => (ip, mask),
+            _ => return false,
+        };
+        if ip.is_ipv6() && !supports_ipv6 {
+            continue;
+        }
+        wanted.push((ip, mask));
+    }
+    if wanted.is_empty() || wanted.iter().any(|w| !current.contains(w)) {
+        return false;
+    }
+
+    current.iter().all(|c| {
+        if wanted.contains(c) {
+            return true;
+        }
+        match c.0 {
+            IpAddr::V6(v6) => {
+                let oct = v6.octets();
+                let link_local = oct[0] == 0xfe && (oct[1] & 0xc0) == 0x80;
+                link_local || !supports_ipv6
+            }
+            IpAddr::V4(_) => false,
+        }
+    })
+}
+
 struct Link(LinkMessage);
 
 impl Link {
@@ -1553,6 +1650,11 @@ impl Link {
     /// Returns whether the link is UP
     fn is_up(&self) -> bool {
         self.header.flags.contains(LinkFlags::Up)
+    }
+
+    /// Returns whether the link has ARP switched off
+    fn is_noarp(&self) -> bool {
+        self.header.flags.contains(LinkFlags::Noarp)
     }
 
     fn index(&self) -> u32 {
@@ -1737,6 +1839,167 @@ mod tests {
 
         assert_ne!(message.header, LinkHeader::default());
         assert_eq!(message.name(), "lo");
+    }
+
+    fn iface_with(name: &str, mtu: u64, addrs: &[(&str, &str)]) -> Interface {
+        Interface {
+            name: name.to_string(),
+            mtu,
+            IPAddresses: addrs
+                .iter()
+                .map(|(a, m)| IPAddress {
+                    address: a.to_string(),
+                    mask: m.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn addr(s: &str, prefix: u8) -> (IpAddr, u8) {
+        (IpAddr::from_str(s).unwrap(), prefix)
+    }
+
+    #[test]
+    fn interface_already_matches_when_nothing_would_change() {
+        let iface = iface_with("eth0", 9001, &[("10.0.4.67", "32")]);
+        let current = [addr("10.0.4.67", 32), addr("fe80::3c7c:aff:fea2:93a1", 64)];
+        assert!(interface_already_matches(
+            true,
+            "eth0",
+            Some(9001),
+            false,
+            &current,
+            &iface,
+            true
+        ));
+    }
+
+    #[test]
+    fn interface_already_matches_is_false_when_work_remains() {
+        let iface = iface_with("eth0", 9001, &[("10.0.4.67", "32")]);
+        let good = [addr("10.0.4.67", 32)];
+        // A stale IPv4 address from the previous host is still on the link.
+        let stale = [addr("10.0.4.67", 32), addr("10.0.9.244", 32)];
+        // The requested address is not there yet.
+        let missing = [addr("10.0.9.244", 32)];
+        // Same address, different prefix length.
+        let prefix = [addr("10.0.4.67", 24)];
+        // A global IPv6 address the request does not name, IPv6 enabled.
+        let v6 = [addr("10.0.4.67", 32), addr("2001:db8::1", 64)];
+
+        assert!(!interface_already_matches(
+            true,
+            "eth0",
+            Some(9001),
+            false,
+            &stale,
+            &iface,
+            true
+        ));
+        assert!(!interface_already_matches(
+            true,
+            "eth0",
+            Some(9001),
+            false,
+            &missing,
+            &iface,
+            true
+        ));
+        assert!(!interface_already_matches(
+            true,
+            "eth0",
+            Some(9001),
+            false,
+            &prefix,
+            &iface,
+            true
+        ));
+        assert!(!interface_already_matches(
+            true,
+            "eth0",
+            Some(9001),
+            false,
+            &v6,
+            &iface,
+            true
+        ));
+        // IPv6 disabled in the guest: the same address is left alone, so it matches.
+        assert!(interface_already_matches(
+            true,
+            "eth0",
+            Some(9001),
+            false,
+            &v6,
+            &iface,
+            false
+        ));
+        // Link state, name, MTU or ARP flag differ.
+        assert!(!interface_already_matches(
+            false,
+            "eth0",
+            Some(9001),
+            false,
+            &good,
+            &iface,
+            true
+        ));
+        assert!(!interface_already_matches(
+            true,
+            "eth1",
+            Some(9001),
+            false,
+            &good,
+            &iface,
+            true
+        ));
+        assert!(!interface_already_matches(
+            true,
+            "eth0",
+            Some(1500),
+            false,
+            &good,
+            &iface,
+            true
+        ));
+        assert!(!interface_already_matches(
+            true, "eth0", None, false, &good, &iface, true
+        ));
+        assert!(!interface_already_matches(
+            true,
+            "eth0",
+            Some(9001),
+            true,
+            &good,
+            &iface,
+            true
+        ));
+    }
+
+    #[test]
+    fn interface_already_matches_is_false_for_an_unusable_request() {
+        let good = [addr("10.0.4.67", 32)];
+        let empty = iface_with("eth0", 9001, &[]);
+        let garbage = iface_with("eth0", 9001, &[("not-an-ip", "32")]);
+        assert!(!interface_already_matches(
+            true,
+            "eth0",
+            Some(9001),
+            false,
+            &good,
+            &empty,
+            true
+        ));
+        assert!(!interface_already_matches(
+            true,
+            "eth0",
+            Some(9001),
+            false,
+            &good,
+            &garbage,
+            true
+        ));
     }
 
     #[tokio::test]

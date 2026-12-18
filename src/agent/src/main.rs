@@ -95,6 +95,10 @@ cfg_if! {
 
 const NAME: &str = "kata-agent";
 
+/// Fewest worker threads the agent runtime is built with, whatever the number
+/// of CPUs the guest has when the agent starts.
+const AGENT_MIN_WORKER_THREADS: usize = 4;
+
 const UNIX_SOCKET_PREFIX: &str = "unix://";
 
 // Legacy (non-extension) rootfs locations for the CoCo guest components. They are
@@ -413,7 +417,17 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         exit(0);
     }
 
+    // The runtime's default is one worker per CPU present when the agent
+    // starts. A guest commonly boots with a single vCPU and gets the rest by
+    // hot-plug, which leaves the agent with one worker for its whole life:
+    // one request that blocks inside a system call then stops every other
+    // request, the health check included. Keep a fixed minimum instead.
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(AGENT_MIN_WORKER_THREADS);
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
         .enable_all()
         .build()?;
 
