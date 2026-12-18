@@ -354,6 +354,10 @@ type Sandbox struct {
 	// the settle instrumentation in renumberGuestNetworkAsync can report
 	// how long after resume the in-guest agent first answered vsock.
 	agentSettleStart time.Time
+
+	// renumber lets one guest network renumber run at a time, and one
+	// background retry loop exist, for this sandbox.
+	renumber renumberGate
 }
 
 // SetAgentUnreachable marks (or clears) the in-guest agent as unreachable so
@@ -4084,7 +4088,16 @@ func (s *Sandbox) PairAgentAfterMigration(ctx context.Context) error {
 	// We snapshot s.Logger() and detach from ctx (it'll be cancelled
 	// when CompleteHandoff returns); the goroutine uses its own bounded
 	// context so it can run after the handler exits.
-	go s.renumberGuestNetworkAsync()
+	// One loop is enough: pairing can be requested again while the loop
+	// from the first request is still inside its retry window.
+	if s.renumber.startAsync() {
+		go func() {
+			defer s.renumber.asyncDone()
+			s.renumberGuestNetworkAsync()
+		}()
+	} else {
+		s.Logger().Warn("PairAgentAfterMigration: guest renumber retry loop already running; not starting another")
+	}
 
 	// Step 3: sandbox state. Validate the transition before flipping
 	// so we don't bypass the state machine — if the sandbox is
@@ -4294,6 +4307,16 @@ func (s *Sandbox) PushDestIPsToGuestAgent(ctx context.Context) error {
 //     and matching by name (eth0). Then we issue UpdateInterface
 //     with the existing MAC and the destination IPAddresses.
 func (s *Sandbox) pushDestIPsToGuestAgent(ctx context.Context) error {
+	joined, err := s.renumber.run(ctx, s.pushDestIPsToGuestAgentLocked)
+	if joined {
+		s.Logger().Warn("pushDestIPsToGuestAgent: a renumber already in flight succeeded; not sending it again")
+	}
+	return err
+}
+
+// pushDestIPsToGuestAgentLocked is one renumber sequence. Call it only
+// through s.renumber.run, which keeps two sequences from overlapping.
+func (s *Sandbox) pushDestIPsToGuestAgentLocked(ctx context.Context) error {
 	endpoints := s.network.Endpoints()
 	s.Logger().WithField("endpointCount", len(endpoints)).
 		Warn("pushDestIPsToGuestAgent: ENTRY")
@@ -4538,12 +4561,16 @@ func (s *Sandbox) pushDestIPsToGuestAgent(ctx context.Context) error {
 		}
 		routesStart := time.Now()
 		if _, err := s.agent.updateRoutes(ctx, routes); err != nil {
+			// The interface update takes the link down and up, which
+			// drops the guest's routes. Without this call landing the
+			// guest has its new address and no default route, so the
+			// renumber has not succeeded and must not be reported so.
 			s.Logger().WithError(err).WithField("elapsed", time.Since(routesStart).String()).
-				Warn("pushDestIPsToGuestAgent: updateRoutes failed (best-effort, continuing)")
-		} else {
-			s.Logger().WithField("elapsed", time.Since(routesStart).String()).
-				Warn("pushDestIPsToGuestAgent: updateRoutes succeeded")
+				Warn("pushDestIPsToGuestAgent: updateRoutes FAILED")
+			return fmt.Errorf("updating routes in guest: %w", err)
 		}
+		s.Logger().WithField("elapsed", time.Since(routesStart).String()).
+			Warn("pushDestIPsToGuestAgent: updateRoutes succeeded")
 	}
 
 	// Re-poll the guest to confirm the update actually landed. If the
@@ -4555,7 +4582,7 @@ func (s *Sandbox) pushDestIPsToGuestAgent(ctx context.Context) error {
 	postUpdate, err := k.listInterfaces(ctx)
 	if err != nil {
 		s.Logger().WithError(err).Warn("pushDestIPsToGuestAgent: post-update listInterfaces failed; cannot verify")
-		return nil
+		return fmt.Errorf("verifying in-guest interfaces after the update: %w", err)
 	}
 	for i, gi := range postUpdate {
 		ips := make([]string, 0, len(gi.IPAddresses))

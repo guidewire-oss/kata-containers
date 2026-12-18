@@ -843,10 +843,12 @@ func (s *service) handleMigrationRenumberGuest(w http.ResponseWriter, r *http.Re
 	}
 	shimLog.Warn("handleMigrationRenumberGuest: ENTRY (forced renumber requested)")
 	start := time.Now()
-	// 30s budget — generous since the in-guest agent can be slow to
-	// settle post-migration. Synchronous because the caller wants a
+	// 25s budget — generous since the in-guest agent can be slow to
+	// settle post-migration, and short of the 30s a caller typically
+	// allows, so a failure reaches the caller as an answer instead of
+	// as its own timeout. Synchronous because the caller wants a
 	// definitive yes/no, not "scheduled".
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
 	if err := s.sandbox.PushDestIPsToGuestAgent(ctx); err != nil {
 		elapsed := time.Since(start).String()
