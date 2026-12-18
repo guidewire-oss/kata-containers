@@ -1,0 +1,583 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anoop Gopalakrishnan <anoop2811@aol.in>
+Date: Fri, 18 Dec 2026 04:13:04 +0000
+Subject: [PATCH] migration: send unlinked-but-open regular files by value
+
+A guest process can unlink a file and keep using it. Such an inode has no
+path, so it used to reach the migration destination as an invalid inode:
+reads fail with EIO and a mapping of the file kills its process with SIGBUS.
+
+With --migration-preserve-unlinked=<bytes>, the source sends the content of
+such files in the device state, up to the given total, and the destination
+recreates each one as an anonymous file and binds the inode to it. The
+option is off by default, and a state that carries no such file is
+unchanged.
+
+Signed-off-by: Anoop Gopalakrishnan <anoop2811@aol.in>
+---
+ src/main.rs                                   |  14 ++
+ .../device_state/deserialization.rs           |  43 ++++
+ src/passthrough/device_state/mod.rs           |   1 +
+ src/passthrough/device_state/serialization.rs |  10 +
+ src/passthrough/device_state/serialized.rs    |  13 ++
+ src/passthrough/device_state/unlinked.rs      | 213 ++++++++++++++++++
+ src/passthrough/mod.rs                        | 151 +++++++++++++
+ 7 files changed, 445 insertions(+)
+ create mode 100644 src/passthrough/device_state/unlinked.rs
+
+diff --git a/src/main.rs b/src/main.rs
+index e92a742..e38e841 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -414,6 +414,19 @@ struct Opt {
+     /// This parameter is ignored on the destination side.
+     #[arg(long = "migration-confirm-paths")]
+     migration_confirm_paths: bool,
++
++    /// Send regular files that the guest has unlinked but still uses by value on migration, up to
++    /// this many bytes of content in total.  Such files have no path, so without this option they
++    /// arrive at the destination as invalid inodes: reads fail and a mapping kills its process.
++    /// The destination recreates each one as an anonymous file.
++    ///
++    /// The content is transferred during switch-over, i.e. while the guest is stopped, so keep
++    /// the limit small.  Files that do not fit are migrated as invalid inodes.  The destination
++    /// must understand such state; a state that carries no such file is unchanged.
++    ///
++    /// 0 (the default) disables this.  This parameter is ignored on the destination side.
++    #[arg(long = "migration-preserve-unlinked", default_value = "0")]
++    migration_preserve_unlinked: u64,
+ }
+ 
+ fn parse_compat(opt: Opt) -> Opt {
+@@ -861,6 +874,7 @@ fn main() {
+         migration_on_error: opt.migration_on_error,
+         migration_verify_handles: opt.migration_verify_handles,
+         migration_confirm_paths: opt.migration_confirm_paths,
++        migration_preserve_unlinked: opt.migration_preserve_unlinked,
+         migration_mode: opt.migration_mode,
+         uid_map: Some(opt.translate_uid),
+         gid_map: Some(opt.translate_gid),
+diff --git a/src/passthrough/device_state/deserialization.rs b/src/passthrough/device_state/deserialization.rs
+index 83430a0..860d07c 100644
+--- a/src/passthrough/device_state/deserialization.rs
++++ b/src/passthrough/device_state/deserialization.rs
+@@ -12,6 +12,7 @@
+ use crate::fuse;
+ use crate::passthrough::device_state::preserialization::HandleMigrationInfo;
+ use crate::passthrough::device_state::serialized;
++use crate::passthrough::device_state::unlinked;
+ use crate::passthrough::file_handle::SerializableFileHandle;
+ use crate::passthrough::inode_store::{InodeData, InodeIds, StrongInodeReference};
+ use crate::passthrough::mount_fd::MountFd;
+@@ -304,6 +305,48 @@ impl serialized::Inode {
+                 fs.inodes.new_inode(inode_data)?;
+                 Ok(true)
+             }
++
++            serialized::InodeLocation::Unlinked {
++                dir_hint,
++                mode,
++                uid,
++                gid,
++                data,
++            } => {
++                if self.id == fuse::ROOT_ID {
++                    return Err(other_io_error(
++                        "Refusing to use unlinked file given for root node".to_string(),
++                    ));
++                }
++
++                // Create the file in the hinted directory if we have it; it is on the filesystem
++                // the file was on.  Defer until that directory has been deserialized.  Without a
++                // usable hint, fall back to the shared directory.
++                let hinted = match dir_hint {
++                    Some(dir) => match fs.inodes.get(*dir) {
++                        None => return Ok(false),
++                        Some(dir_data) => Some(dir_data),
++                    },
++                    None => None,
++                };
++                let Some(root) = fs.inodes.get(fuse::ROOT_ID) else {
++                    return Ok(false);
++                };
++                let restore_in = |dir_data: &InodeData| {
++                    let dir_fd = dir_data.get_file()?;
++                    unlinked::restore(fs, self.id, self.refcount, &dir_fd, *mode, *uid, *gid, data)
++                };
++
++                let inode_data = hinted
++                    .as_ref()
++                    .ok_or_else(|| other_io_error("No directory hint"))
++                    .and_then(|dir_data| restore_in(dir_data))
++                    .or_else(|_| restore_in(&root))
++                    .or_else(|err| self.deserialize_invalid_inode(fs, err))?;
++
++                fs.inodes.new_inode(inode_data)?;
++                Ok(true)
++            }
+         }
+     }
+ 
+diff --git a/src/passthrough/device_state/mod.rs b/src/passthrough/device_state/mod.rs
+index d7d6df9..2e5e7d2 100644
+--- a/src/passthrough/device_state/mod.rs
++++ b/src/passthrough/device_state/mod.rs
+@@ -17,6 +17,7 @@ mod deserialization;
+ pub(super) mod preserialization;
+ mod serialization;
+ mod serialized;
++mod unlinked;
+ 
+ use crate::filesystem::SerializableFileSystem;
+ use crate::passthrough::{MigrationMode, PassthroughFs};
+diff --git a/src/passthrough/device_state/serialization.rs b/src/passthrough/device_state/serialization.rs
+index 7b6ce69..994965e 100644
+--- a/src/passthrough/device_state/serialization.rs
++++ b/src/passthrough/device_state/serialization.rs
+@@ -13,6 +13,7 @@ use crate::passthrough::device_state::preserialization::{
+     self, HandleMigrationInfo, InodeMigrationInfo,
+ };
+ use crate::passthrough::device_state::serialized;
++use crate::passthrough::device_state::unlinked;
+ use crate::passthrough::inode_store::InodeData;
+ use crate::passthrough::mount_fd::MountFds;
+ use crate::passthrough::util::relative_path;
+@@ -51,12 +52,21 @@ impl From<&PassthroughFs> for serialized::PassthroughFsV2 {
+     /// their migration info set)
+     fn from(fs: &PassthroughFs) -> Self {
+         let handles_map = fs.handles.read().unwrap();
++        let mut unlinked = unlinked::Collector::new(fs);
+ 
+         let inodes: Vec<serialized::Inode> = fs.inodes.iter().map(|inode| {
+             inode
+                 .as_ref()
+                 .as_serialized(fs)
+                 .unwrap_or_else(|err| {
++                    if let Some(location) = unlinked.collect(inode.as_ref()) {
++                        return serialized::Inode {
++                            id: inode.inode,
++                            refcount: inode.refcount.load(Ordering::Relaxed),
++                            location,
++                            file_handle: None,
++                        };
++                    }
+                     warn!(
+                         "Failed to serialize inode {} (st_dev={}, mnt_id={}, st_ino={}): {err}; marking as invalid",
+                         inode.inode, inode.ids.dev, inode.ids.mnt_id, inode.ids.ino
+diff --git a/src/passthrough/device_state/serialized.rs b/src/passthrough/device_state/serialized.rs
+index cc05e24..ce42763 100644
+--- a/src/passthrough/device_state/serialized.rs
++++ b/src/passthrough/device_state/serialized.rs
+@@ -125,6 +125,19 @@ pub(super) enum InodeLocation {
+         /// [`PassthroughFsV2.mount_paths`](PassthroughFsV2#structfield.mount_paths) map).
+         handle: SerializableFileHandle,
+     },
++
++    /// A regular file with no name left (unlinked while in use), sent by value; only with
++    /// `--migration-preserve-unlinked`.  Must stay the last variant: postcard encodes variants by
++    /// index, so a state without such inodes stays readable by a virtiofsd without this variant.
++    Unlinked {
++        /// A directory inode on the same filesystem, to create the file in; `None` for the
++        /// shared directory
++        dir_hint: Option<InodeId>,
++        mode: u32,
++        uid: u32,
++        gid: u32,
++        data: Vec<u8>,
++    },
+ }
+ 
+ /// Serializable representation of an open file (a handle)
+diff --git a/src/passthrough/device_state/unlinked.rs b/src/passthrough/device_state/unlinked.rs
+new file mode 100644
+index 0000000..c83a43f
+--- /dev/null
++++ b/src/passthrough/device_state/unlinked.rs
+@@ -0,0 +1,213 @@
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++/*!
++ * Migrating regular files that have no name left.
++ *
++ * A guest process can unlink a file and keep using it.  Such an inode has no path, so neither
++ * migration mode can tell the destination where to find it, and it used to arrive there as an
++ * invalid inode: reads fail with EIO and a mapping of it kills the process with SIGBUS.
++ *
++ * With `--migration-preserve-unlinked=<bytes>`, the source instead sends the content of such
++ * files by value, and the destination recreates each one as an anonymous file (`O_TMPFILE`) and
++ * binds the inode to it.  The total content sent is bounded by the option's value, because it is
++ * transferred during switch-over, while the guest is stopped.  Files that do not fit are sent as
++ * invalid inodes, as before.
++ */
++
++use crate::oslib;
++use crate::passthrough::device_state::serialized;
++use crate::passthrough::file_handle::FileOrHandle;
++use crate::passthrough::inode_store::{Inode as InodeId, InodeData, InodeIds};
++use crate::passthrough::stat::statx;
++use crate::passthrough::util::reopen_fd_through_proc;
++use crate::passthrough::PassthroughFs;
++use crate::util::{other_io_error, ResultErrorContext};
++use std::collections::HashMap;
++use std::ffi::CString;
++use std::fs::File;
++use std::io::{self, Read, Write};
++use std::os::unix::io::{AsRawFd, FromRawFd};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::Mutex;
++
++/// Source side: collects unlinked files while the inode store is serialized.
++pub(super) struct Collector<'a> {
++    fs: &'a PassthroughFs,
++    /// Bytes of content that may still be sent
++    budget: u64,
++    /// For each device, a directory inode on it that the destination will be able to find
++    dirs: HashMap<libc::dev_t, InodeId>,
++}
++
++impl<'a> Collector<'a> {
++    pub(super) fn new(fs: &'a PassthroughFs) -> Self {
++        let mut dirs = HashMap::new();
++        if fs.cfg.migration_preserve_unlinked > 0 {
++            for inode in fs.inodes.iter() {
++                if inode.mode & libc::S_IFMT == libc::S_IFDIR
++                    && inode.migration_info.lock().unwrap().is_some()
++                {
++                    dirs.entry(inode.ids.dev).or_insert(inode.inode);
++                }
++            }
++        }
++        Collector {
++            fs,
++            budget: fs.cfg.migration_preserve_unlinked,
++            dirs,
++        }
++    }
++
++    /// If `inode` is an unlinked regular file whose content still fits the budget, return the
++    /// location that carries it.  `None` means the inode is not such a file, or cannot be sent.
++    pub(super) fn collect(&mut self, inode: &InodeData) -> Option<serialized::InodeLocation> {
++        if self.fs.cfg.migration_preserve_unlinked == 0
++            || inode.mode & libc::S_IFMT != libc::S_IFREG
++        {
++            return None;
++        }
++        match self.read(inode) {
++            Ok(location) => location,
++            Err(err) => {
++                warn!("Cannot send unlinked inode {} by value: {err}", inode.inode);
++                None
++            }
++        }
++    }
++
++    fn read(&mut self, inode: &InodeData) -> io::Result<Option<serialized::InodeLocation>> {
++        let path_fd = inode.get_file()?;
++        let st = statx(&path_fd, None)?;
++        if st.st.st_nlink != 0 {
++            return Ok(None);
++        }
++        let size = st.st.st_size as u64;
++        if size > self.budget {
++            return Err(other_io_error(format!(
++                "{size} bytes do not fit the remaining budget of {} bytes",
++                self.budget
++            )));
++        }
++
++        let file = reopen_fd_through_proc(
++            &path_fd,
++            libc::O_RDONLY | libc::O_CLOEXEC,
++            &self.fs.proc_self_fd,
++        )?;
++        let mut data = Vec::with_capacity(size as usize);
++        // The file may have grown since the stat; never read past the budget
++        file.take(self.budget + 1).read_to_end(&mut data)?;
++        if data.len() as u64 > self.budget {
++            return Err(other_io_error("file grew beyond the remaining budget"));
++        }
++        self.budget -= data.len() as u64;
++
++        info!(
++            "Sending unlinked inode {} by value ({} bytes)",
++            inode.inode,
++            data.len()
++        );
++        Ok(Some(serialized::InodeLocation::Unlinked {
++            dir_hint: self.dirs.get(&inode.ids.dev).copied(),
++            mode: st.st.st_mode,
++            uid: st.st.st_uid,
++            gid: st.st.st_gid,
++            data,
++        }))
++    }
++}
++
++/// Create a file without a name in the directory `dir` (an `O_PATH` FD).
++fn create_anonymous(fs: &PassthroughFs, dir: &impl AsRawFd, perm: u32) -> io::Result<File> {
++    // `dir` is an `O_PATH` FD; go through /proc/self/fd to get a file in that directory
++    let dir_name = CString::new(format!("{}", dir.as_raw_fd())).unwrap();
++    let flags = libc::O_RDWR | libc::O_CLOEXEC;
++    match oslib::openat(
++        &fs.proc_self_fd,
++        &dir_name,
++        libc::O_TMPFILE | flags,
++        Some(perm),
++    ) {
++        // Safe because we have just opened this FD
++        Ok(fd) => return Ok(unsafe { File::from_raw_fd(fd) }),
++        Err(err) => debug!("O_TMPFILE not usable here ({err}), creating and unlinking a file"),
++    }
++
++    // Not every filesystem has O_TMPFILE.  Create a file under a name nothing else uses, and
++    // take the name away again right after.
++    static COUNTER: AtomicU64 = AtomicU64::new(0);
++    let name = CString::new(format!(
++        ".virtiofsd-unlinked-{}-{}",
++        std::process::id(),
++        COUNTER.fetch_add(1, Ordering::Relaxed)
++    ))
++    .unwrap();
++    let fd = oslib::openat(
++        dir,
++        &name,
++        libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | flags,
++        Some(perm),
++    )?;
++    // Safe because we have just opened this FD
++    let file = unsafe { File::from_raw_fd(fd) };
++    // Safe because the FD and the name are valid, and we check the result
++    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } < 0 {
++        return Err(io::Error::last_os_error()).err_context(|| "Unlinking the new file");
++    }
++    Ok(file)
++}
++
++/// Destination side: recreate an unlinked file and return the inode data bound to it.
++///
++/// `dir` is where to create it: the hinted directory when the source sent one and we have it,
++/// otherwise the shared directory.
++pub(super) fn restore(
++    fs: &PassthroughFs,
++    id: InodeId,
++    refcount: u64,
++    dir: &impl AsRawFd,
++    mode: u32,
++    uid: u32,
++    gid: u32,
++    data: &[u8],
++) -> io::Result<InodeData> {
++    let perm = mode & 0o7777;
++    let mut tmp = create_anonymous(fs, dir, perm).err_context(|| "Creating anonymous file")?;
++    tmp.write_all(data).err_context(|| "Writing content")?;
++
++    // Safe because the FD is valid, the path is a valid empty C string, and we check the result
++    let ret = unsafe {
++        libc::fchownat(
++            tmp.as_raw_fd(),
++            b"\0".as_ptr() as *const libc::c_char,
++            uid,
++            gid,
++            libc::AT_EMPTY_PATH,
++        )
++    };
++    if ret < 0 {
++        return Err(io::Error::last_os_error()).err_context(|| "Setting owner");
++    }
++    // The umask may have removed bits on creation.  Safe because the FD is valid.
++    if unsafe { libc::fchmod(tmp.as_raw_fd(), perm) } < 0 {
++        return Err(io::Error::last_os_error()).err_context(|| "Setting mode");
++    }
++
++    let path_fd = reopen_fd_through_proc(&tmp, libc::O_PATH | libc::O_CLOEXEC, &fs.proc_self_fd)?;
++    let st = statx(&path_fd, None)?;
++
++    // Always keep the FD: a file handle to an inode with no links and no open FD goes stale
++    Ok(InodeData {
++        inode: id,
++        file_or_handle: FileOrHandle::File(fs.guest_fds.allocate(path_fd)?),
++        refcount: AtomicU64::new(refcount),
++        ids: InodeIds {
++            ino: st.st.st_ino,
++            dev: st.st.st_dev,
++            mnt_id: st.mnt_id,
++        },
++        mode: st.st.st_mode,
++        migration_info: Mutex::new(None),
++    })
++}
+diff --git a/src/passthrough/mod.rs b/src/passthrough/mod.rs
+index 6031227..b19513f 100644
+--- a/src/passthrough/mod.rs
++++ b/src/passthrough/mod.rs
+@@ -425,6 +425,13 @@ pub struct Config {
+     /// The default is `false`.
+     pub migration_confirm_paths: bool,
+ 
++    /// How many bytes of content of unlinked-but-open regular files to send by value on
++    /// migration, in total.  Such files have no path, so without this they arrive at the
++    /// destination as invalid inodes.  The content is transferred during switch-over.
++    ///
++    /// The default is 0, which sends none.
++    pub migration_preserve_unlinked: u64,
++
+     /// Defines how to migrate our internal state to the destination instance.
+     ///
+     /// The default is `FindPaths`.
+@@ -477,6 +484,7 @@ impl Default for Config {
+             migration_on_error: MigrationOnError::Abort,
+             migration_verify_handles: false,
+             migration_confirm_paths: false,
++            migration_preserve_unlinked: 0,
+             migration_mode: MigrationMode::FindPaths,
+             uid_map: None,
+             gid_map: None,
+@@ -2799,4 +2807,147 @@ mod tests {
+             name,
+         ));
+     }
++
++    /// A shared directory in the system's temporary directory, removed on drop.
++    struct SharedDir(std::path::PathBuf);
++
++    impl SharedDir {
++        fn new(tag: &str) -> Self {
++            let dir = std::env::temp_dir().join(format!(
++                "virtiofsd-test-{tag}-{}-{:?}",
++                std::process::id(),
++                std::thread::current().id()
++            ));
++            std::fs::create_dir_all(&dir).unwrap();
++            SharedDir(dir)
++        }
++
++        fn fs(&self, preserve_unlinked: u64) -> PassthroughFs {
++            let fs = PassthroughFs::new(Config {
++                root_dir: self.0.to_str().unwrap().to_string(),
++                migration_on_error: MigrationOnError::GuestError,
++                migration_preserve_unlinked: preserve_unlinked,
++                ..Default::default()
++            })
++            .unwrap();
++            fs.open_root_node().unwrap();
++            fs
++        }
++    }
++
++    impl Drop for SharedDir {
++        fn drop(&mut self) {
++            let _ = std::fs::remove_dir_all(&self.0);
++        }
++    }
++
++    /// Migrate `src`'s state into a fresh instance on the same shared directory.
++    fn migrate(dir: &SharedDir, src: &PassthroughFs) -> PassthroughFs {
++        use crate::filesystem::SerializableFileSystem;
++        use std::io::{Seek, SeekFrom};
++
++        let state_path = dir.0.join(".state");
++        let state = std::fs::OpenOptions::new()
++            .read(true)
++            .write(true)
++            .create(true)
++            .truncate(true)
++            .open(&state_path)
++            .unwrap();
++        std::fs::remove_file(&state_path).unwrap();
++
++        src.prepare_serialization(Arc::new(AtomicBool::new(false)));
++        src.serialize(state.try_clone().unwrap()).unwrap();
++
++        let mut state = state;
++        state.seek(SeekFrom::Start(0)).unwrap();
++        let dst = PassthroughFs::new(Config {
++            root_dir: dir.0.to_str().unwrap().to_string(),
++            migration_on_error: MigrationOnError::GuestError,
++            migration_preserve_unlinked: src.cfg.migration_preserve_unlinked,
++            ..Default::default()
++        })
++        .unwrap();
++        dst.deserialize_and_apply(state).unwrap();
++        dst
++    }
++
++    /// Look `name` up in the shared directory, then unlink it while the inode stays referenced.
++    fn lookup_then_unlink(
++        dir: &SharedDir,
++        fs: &PassthroughFs,
++        name: &str,
++        content: &[u8],
++    ) -> Inode {
++        std::fs::write(dir.0.join(name), content).unwrap();
++        let c_name = CString::new(name).unwrap();
++        let entry = fs.do_lookup(fuse::ROOT_ID, &c_name).unwrap();
++        fs.do_unlink(fuse::ROOT_ID, &c_name, 0).unwrap();
++        assert!(!dir.0.join(name).exists());
++        entry.inode
++    }
++
++    fn read_inode(fs: &PassthroughFs, inode: Inode) -> io::Result<Vec<u8>> {
++        use std::io::Read;
++
++        let data = fs.inodes.get(inode).ok_or_else(ebadf)?;
++        let file = data.open_file(libc::O_RDONLY | libc::O_CLOEXEC, &fs.proc_self_fd)?;
++        let mut content = Vec::new();
++        // Safe because `file` is open, and the duplicate is owned by the new `File`
++        let mut file = unsafe { File::from_raw_fd(libc::dup(file.as_raw_fd())) };
++        file.read_to_end(&mut content)?;
++        Ok(content)
++    }
++
++    #[test]
++    fn unlinked_file_is_lost_on_migration_by_default() {
++        let dir = SharedDir::new("lost");
++        let src = dir.fs(0);
++        let inode = lookup_then_unlink(&dir, &src, "scratch", b"still in use");
++
++        let dst = migrate(&dir, &src);
++        assert!(read_inode(&dst, inode).is_err());
++    }
++
++    #[test]
++    fn unlinked_file_survives_migration_when_preserved() {
++        let dir = SharedDir::new("kept");
++        let src = dir.fs(1 << 20);
++        let content: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
++        let inode = lookup_then_unlink(&dir, &src, "scratch", &content);
++
++        // A file that still has its name goes the usual way
++        std::fs::write(dir.0.join("kept"), b"named").unwrap();
++        let named = src
++            .do_lookup(fuse::ROOT_ID, &CString::new("kept").unwrap())
++            .unwrap()
++            .inode;
++
++        let dst = migrate(&dir, &src);
++        assert_eq!(read_inode(&dst, inode).unwrap(), content);
++        assert_eq!(read_inode(&dst, named).unwrap(), b"named");
++
++        // Recreated without a name, with the source's mode
++        let data = dst.inodes.get(inode).unwrap();
++        let st = statx(&data.get_file().unwrap(), None).unwrap();
++        assert_eq!(st.st.st_nlink, 0);
++        assert_eq!(st.st.st_mode & libc::S_IFMT, libc::S_IFREG);
++        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
++
++        // And it survives a second hop
++        let dst2 = migrate(&dir, &dst);
++        assert_eq!(read_inode(&dst2, inode).unwrap(), content);
++    }
++
++    #[test]
++    fn unlinked_file_over_the_budget_is_lost() {
++        let dir = SharedDir::new("budget");
++        let src = dir.fs(10);
++        let small = lookup_then_unlink(&dir, &src, "small", b"12345678");
++        let big = lookup_then_unlink(&dir, &src, "big", b"this one does not fit");
++
++        let dst = migrate(&dir, &src);
++        assert_eq!(read_inode(&dst, small).unwrap(), b"12345678");
++        assert!(read_inode(&dst, big).is_err());
++    }
+ }
