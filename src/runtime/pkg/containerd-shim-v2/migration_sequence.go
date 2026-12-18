@@ -145,10 +145,11 @@ func parseIncomingMigrateOptions(ann map[string]string) vc.MigrateOptions {
 			}).Warn("parseIncomingMigrateOptions: invalid multifd zstd level; ignoring")
 		}
 	}
-	// Destination-only: the source does not need to know. Only "true"
-	// sets the capability; "false" leaves it out rather than sending
+	// Destination-only: the source does not need to know. A value that
+	// strconv.ParseBool reads as true ("true", "1") sets the capability;
+	// one it reads as false leaves it out rather than sending
 	// state=false, so a QEMU that lacks the capability is not asked
-	// about it.
+	// about it. Anything else is logged and ignored.
 	if raw := ann[annotations.MigrationZeroPageSkipHoles]; raw != "" {
 		if on, err := strconv.ParseBool(raw); err != nil {
 			shimLog.WithFields(map[string]interface{}{
