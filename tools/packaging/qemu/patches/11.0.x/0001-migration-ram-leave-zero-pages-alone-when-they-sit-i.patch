@@ -23,8 +23,10 @@ before. So is every block that is not a shared file mapping with pages
 of the host page size.
 
 The hole found by one lseek() is remembered for the run of zero page
-records that follows, and forgotten at any other record and whenever
-the load loop yields.
+records that follows, and forgotten at any other record and at the
+loop's periodic yield. Nothing else writes guest RAM during such a run:
+the incoming VM is stopped, and the setups with a second writer
+(multifd, postcopy, COLO) do not take this path.
 
 The capability is refused together with postcopy-ram, which needs
 received pages populated, and with x-colo, which loads into a cache. It
