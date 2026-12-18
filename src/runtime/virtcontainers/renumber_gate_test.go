@@ -13,8 +13,17 @@ import (
 	"testing"
 	"time"
 
+	pbTypes "github.com/kata-containers/kata-containers/src/runtime/virtcontainers/pkg/agent/protocols"
 	"github.com/stretchr/testify/assert"
 )
+
+// waitForRenumberWaiter returns once a caller is blocked on the renumber in
+// flight, so a test releases that renumber only with a waiter in place.
+func waitForRenumberWaiter(t *testing.T, g *renumberGate) {
+	t.Helper()
+	assert.Eventually(t, func() bool { return g.waiting.Load() == 1 },
+		5*time.Second, time.Millisecond, "no caller started waiting on the renumber in flight")
+}
 
 func TestRenumberGateRunsOneAtATime(t *testing.T) {
 	assert := assert.New(t)
@@ -76,8 +85,7 @@ func TestRenumberGateWaiterJoinsASuccessfulRun(t *testing.T) {
 		assert.NoError(err)
 		res <- joined
 	}()
-	// Give the second caller time to block on the gate before the first ends.
-	time.Sleep(30 * time.Millisecond)
+	waitForRenumberWaiter(t, &g)
 	close(release)
 
 	assert.True(<-res, "the waiting caller should have joined the first run")
@@ -110,7 +118,7 @@ func TestRenumberGateWaiterRunsAfterAFailedRun(t *testing.T) {
 		assert.NoError(err)
 		res <- joined
 	}()
-	time.Sleep(30 * time.Millisecond)
+	waitForRenumberWaiter(t, &g)
 	close(release)
 
 	assert.False(<-res, "a failed run must not satisfy the waiting caller")
@@ -151,4 +159,67 @@ func TestRenumberGateAllowsOneBackgroundLoop(t *testing.T) {
 	assert.False(g.startAsync(), "a second background loop was allowed to start")
 	g.asyncDone()
 	assert.True(g.startAsync())
+}
+
+func TestRenumberGateCallerWithEndedContextNeverStarts(t *testing.T) {
+	assert := assert.New(t)
+	var g renumberGate
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	called := false
+	joined, err := g.run(ctx, func(context.Context) error { called = true; return nil })
+
+	assert.ErrorIs(err, context.Canceled)
+	assert.False(joined)
+	assert.False(called, "a caller whose context had ended started a renumber")
+}
+
+func TestRenumberGateLateCallerJoinsOrRunsNeverBoth(t *testing.T) {
+	assert := assert.New(t)
+	// Callers that arrive at any point of a run either join it or, with no
+	// run in flight, start their own: fn calls plus joins equals callers.
+	for round := 0; round < 200; round++ {
+		var g renumberGate
+		var calls, joins atomic.Int32
+		var wg sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				joined, err := g.run(context.Background(), func(context.Context) error {
+					calls.Add(1)
+					return nil
+				})
+				assert.NoError(err)
+				if joined {
+					joins.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		assert.Equal(int32(4), calls.Load()+joins.Load())
+		assert.GreaterOrEqual(calls.Load(), int32(1))
+	}
+}
+
+func TestMissingGuestIPv4(t *testing.T) {
+	assert := assert.New(t)
+	v4 := func(a string) *pbTypes.IPAddress {
+		return &pbTypes.IPAddress{Family: pbTypes.IPFamily_v4, Address: a, Mask: "32"}
+	}
+	v6 := &pbTypes.IPAddress{Family: pbTypes.IPFamily_v6, Address: "fd00::2", Mask: "64"}
+	requested := []*pbTypes.Interface{{Name: "eth0", IPAddresses: []*pbTypes.IPAddress{v4("10.0.4.7"), v6}}}
+
+	assert.Empty(missingGuestIPv4(requested, []*pbTypes.Interface{
+		{Name: "lo", IPAddresses: []*pbTypes.IPAddress{v4("127.0.0.1")}},
+		{Name: "eth0", IPAddresses: []*pbTypes.IPAddress{v4("10.0.4.7")}},
+	}), "the address is on the guest; IPv6 is not checked")
+
+	assert.Equal([]string{"10.0.4.7"}, missingGuestIPv4(requested, []*pbTypes.Interface{
+		{Name: "eth0", IPAddresses: []*pbTypes.IPAddress{v4("10.0.9.9")}},
+	}), "the guest kept its old address")
+
+	assert.Equal([]string{"10.0.4.7"}, missingGuestIPv4(requested, nil))
+	assert.Empty(missingGuestIPv4(nil, nil))
 }

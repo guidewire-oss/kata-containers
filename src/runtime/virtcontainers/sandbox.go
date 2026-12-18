@@ -4597,6 +4597,11 @@ func (s *Sandbox) pushDestIPsToGuestAgentLocked(ctx context.Context) error {
 			"phase":  "post-update",
 		}).Warn("pushDestIPsToGuestAgent: post-update guest interface")
 	}
+	if missing := missingGuestIPv4(srcInterfaces, postUpdate); len(missing) > 0 {
+		s.Logger().WithField("missing", missing).
+			Warn("pushDestIPsToGuestAgent: the guest does not carry the requested address after the update")
+		return fmt.Errorf("guest interfaces do not carry %v after the update", missing)
+	}
 	s.Logger().WithField("elapsed", time.Since(verifyStart).String()).
 		Warn("pushDestIPsToGuestAgent: verify complete")
 
