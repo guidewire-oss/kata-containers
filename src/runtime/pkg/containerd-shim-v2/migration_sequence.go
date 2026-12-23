@@ -980,6 +980,19 @@ func (s *service) BeginMigrateSave(ctx context.Context, sinkURI string, opts vc.
 	return s.beginMigrateSave(ctx, sinkURI, opts, false)
 }
 
+// saveThawTimeout bounds the thaw of a workload left running by a save that
+// failed or was abandoned.
+const saveThawTimeout = 30 * time.Second
+
+// thawAfterSave thaws the workload with a context of its own. The context
+// of the save, or of the request that abandons it, may already be done, and
+// a thaw skipped for that reason would leave the guest running but frozen.
+func (s *service) thawAfterSave(ctx context.Context) error {
+	tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveThawTimeout)
+	defer cancel()
+	return s.sandbox.ThawWorkload(tctx)
+}
+
 // beginMigrateSave is BeginMigrateSave with one more choice. With
 // freezeWorkload the containers are paused through the in-guest agent
 // before the vCPUs stop, and the returned state says so: a guest restored
@@ -987,8 +1000,11 @@ func (s *service) BeginMigrateSave(ctx context.Context, sinkURI string, opts vc.
 // /migration/thaw-workload. Nothing the workload could write therefore
 // reaches a volume before the restore is confirmed, which keeps the saved
 // state good for a second restore if the first is given up. A freeze that
-// fails is logged and the save goes on unfrozen. Every path that leaves
-// the guest running here thaws it again.
+// fails is logged and the save goes on unfrozen, unless the failed freeze
+// could not be undone (vc.ErrWorkloadPartlyFrozen): then nothing is saved,
+// because the saved guest would restore with a container paused and no
+// marker to say so. Every path that leaves the guest running here thaws it
+// again, in its own time: the save's context may be what ended the save.
 func (s *service) beginMigrateSave(ctx context.Context, sinkURI string, opts vc.MigrateOptions, freezeWorkload bool) ([]byte, error) {
 	if !IsLiveMigrationEnabled(ctx) {
 		return nil, ErrLiveMigrationDisabled
@@ -1012,17 +1028,21 @@ func (s *service) beginMigrateSave(ctx context.Context, sinkURI string, opts vc.
 
 	frozen := false
 	if freezeWorkload {
-		if err := s.sandbox.FreezeWorkload(ctx); err != nil {
-			shimLog.WithError(err).Warn("BeginMigrateSave: could not freeze the workload; saving it unfrozen")
-		} else {
+		switch err := s.sandbox.FreezeWorkload(ctx); {
+		case err == nil:
 			frozen = true
+		case errors.Is(err, vc.ErrWorkloadPartlyFrozen):
+			_ = s.transitionMigrationMode(ModeOwner)
+			return nil, fmt.Errorf("freeze workload for save: %w", err)
+		default:
+			shimLog.WithError(err).Warn("BeginMigrateSave: could not freeze the workload; saving it unfrozen")
 		}
 	}
 	thaw := func() {
 		if !frozen {
 			return
 		}
-		if err := s.sandbox.ThawWorkload(ctx); err != nil {
+		if err := s.thawAfterSave(ctx); err != nil {
 			shimLog.WithError(err).Error("BeginMigrateSave: could not thaw the workload after a failed save")
 		}
 	}
@@ -1094,7 +1114,7 @@ func (s *service) AbandonMigrateSave(ctx context.Context) error {
 		return fmt.Errorf("resume VM after abandoned save: %w", err)
 	}
 	if s.sandbox.WorkloadFrozen() {
-		if err := s.sandbox.ThawWorkload(ctx); err != nil {
+		if err := s.thawAfterSave(ctx); err != nil {
 			shimLog.WithError(err).Error("AbandonMigrateSave: could not thaw the workload")
 		}
 	}

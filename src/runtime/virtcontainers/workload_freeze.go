@@ -44,6 +44,12 @@ type workloadFreeze struct {
 // to thaw.
 var ErrWorkloadNotFrozen = errors.New("workload is not frozen")
 
+// ErrWorkloadPartlyFrozen is returned by FreezeWorkload when a freeze failed
+// and could not be undone: some container may still be paused. A save taken
+// now would restore with that container paused and nothing to say so, so the
+// caller must not save. ThawWorkload retries the containers concerned.
+var ErrWorkloadPartlyFrozen = errors.New("workload left partly frozen")
+
 // workloadFreezeTimeout bounds the freeze, and the undo of a failed one.
 // Freezing is a write to a cgroup file in the guest. A guest that cannot
 // do it in this time is not going to, and the save must not wait for it.
@@ -91,26 +97,41 @@ func notPaused(err error) bool {
 // FreezeWorkload pauses every workload container through the in-guest
 // agent, within workloadFreezeTimeout. It is all or nothing: if one
 // container cannot be paused, the ones already paused are resumed and the
-// error is returned, leaving the workload running as before.
+// error is returned, leaving the workload running as before. When that undo
+// does not complete either, the error is ErrWorkloadPartlyFrozen and the
+// containers concerned are kept for ThawWorkload to retry.
 func (s *Sandbox) FreezeWorkload(ctx context.Context) error {
 	s.freeze.mu.Lock()
 	defer s.freeze.mu.Unlock()
 	if s.freeze.frozen {
 		return nil
 	}
+	// The undo gets its own time: the freeze's may be what just ran out.
+	undo := func() error {
+		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), workloadFreezeTimeout)
+		defer cancel()
+		return s.resumeUnthawed(uctx)
+	}
+	if len(s.freeze.unthawed) > 0 {
+		// Left over from an earlier freeze that could not be undone.
+		if err := undo(); err != nil {
+			return fmt.Errorf("%w: %v", ErrWorkloadPartlyFrozen, err)
+		}
+	}
 	fctx, cancel := context.WithTimeout(ctx, workloadFreezeTimeout)
 	defer cancel()
 	var done []*Container
 	for _, c := range s.freezeTargets() {
 		if err := s.agent.pauseContainer(fctx, s, *c); err != nil {
-			// The undo gets its own time: fctx may be what just ran out.
-			uctx, ucancel := context.WithTimeout(context.WithoutCancel(ctx), workloadFreezeTimeout)
-			defer ucancel()
+			// The container whose pause failed is undone with the rest: a
+			// pause that timed out may still have taken effect.
+			s.freeze.unthawed = map[string]struct{}{c.id: {}}
 			for _, d := range done {
-				if rerr := s.agent.resumeContainer(uctx, s, *d); rerr != nil {
-					s.Logger().WithError(rerr).WithField("container", d.id).
-						Error("FreezeWorkload: could not resume a container after a failed freeze")
-				}
+				s.freeze.unthawed[d.id] = struct{}{}
+			}
+			if uerr := undo(); uerr != nil {
+				s.Logger().WithError(uerr).Error("FreezeWorkload: could not undo a failed freeze")
+				return fmt.Errorf("pause container %s: %v: %w", c.id, err, ErrWorkloadPartlyFrozen)
 			}
 			return fmt.Errorf("pause container %s: %w", c.id, err)
 		}
@@ -154,6 +175,17 @@ func (s *Sandbox) ThawWorkload(ctx context.Context) error {
 			s.freeze.unthawed[c.id] = struct{}{}
 		}
 	}
+	if err := s.resumeUnthawed(ctx); err != nil {
+		return err
+	}
+	s.Logger().Warn("ThawWorkload: workload thawed")
+	return nil
+}
+
+// resumeUnthawed resumes the containers in freeze.unthawed and drops each
+// one that resumed, or was not paused, from the set. The caller holds
+// freeze.mu.
+func (s *Sandbox) resumeUnthawed(ctx context.Context) error {
 	var failed []string
 	var firstErr error
 	for _, c := range s.thawTargets() {
@@ -173,6 +205,5 @@ func (s *Sandbox) ThawWorkload(ctx context.Context) error {
 		return fmt.Errorf("resume containers %v: %w", failed, firstErr)
 	}
 	s.freeze.unthawed = nil
-	s.Logger().Warn("ThawWorkload: workload thawed")
 	return nil
 }

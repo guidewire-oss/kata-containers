@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -946,6 +947,64 @@ func TestBeginMigrateSaveThawsWhenTheSaveFails(t *testing.T) {
 	assert.Error(t, err)
 	assert.Equal(t, int32(1), thaws.Load(), "a failed save leaves the guest running, so it must be thawed")
 	assert.Equal(t, ModeOwner, s.currentMigrationMode())
+}
+
+func TestBeginMigrateSaveStopsWhenAFailedFreezeCannotBeUndone(t *testing.T) {
+	var freezes, thaws atomic.Int32
+	partly := fmt.Errorf("pause container b: timeout: %w", vc.ErrWorkloadPartlyFrozen)
+	migrated := false
+	mock := saveMock(&freezes, &thaws, partly, nil)
+	mock.MigrateOutFunc = func(string, vc.MigrateOptions) error { migrated = true; return nil }
+	s := newMigrationTestService(t, mock, "")
+	ctx, cancel := context.WithTimeout(liveMigrationCtx(), 5*time.Second)
+	defer cancel()
+
+	_, err := s.beginMigrateSave(ctx, "tcp:127.0.0.1:9999", vc.MigrateOptions{}, true)
+	assert.ErrorIs(t, err, vc.ErrWorkloadPartlyFrozen)
+	assert.False(t, migrated, "a guest with a container left paused must not be saved")
+	assert.Equal(t, ModeOwner, s.currentMigrationMode())
+}
+
+func TestBeginMigrateSaveThawsWithALiveContextWhenTheSaveWasCancelled(t *testing.T) {
+	var freezes, thaws atomic.Int32
+	ctx, cancel := context.WithCancel(liveMigrationCtx())
+	mock := saveMock(&freezes, &thaws, nil, nil)
+	// The save is cancelled while it streams out.
+	mock.MigrateOutFunc = func(string, vc.MigrateOptions) error { cancel(); return context.Canceled }
+	var thawCtxErr error
+	var thawHadDeadline bool
+	mock.ThawWorkloadCtxFunc = func(tctx context.Context) error {
+		thaws.Add(1)
+		thawCtxErr = tctx.Err()
+		_, thawHadDeadline = tctx.Deadline()
+		return nil
+	}
+	s := newMigrationTestService(t, mock, "")
+
+	_, err := s.beginMigrateSave(ctx, "tcp:127.0.0.1:9999", vc.MigrateOptions{}, true)
+	assert.Error(t, err)
+	assert.Equal(t, int32(1), thaws.Load())
+	assert.NoError(t, thawCtxErr, "the thaw must not inherit the cancelled save context")
+	assert.True(t, thawHadDeadline, "the thaw is bounded")
+}
+
+func TestThawWorkloadIsRefusedWhileASaveIsInProgress(t *testing.T) {
+	var freezes, thaws atomic.Int32
+	s := newMigrationTestService(t, saveMock(&freezes, &thaws, nil, nil), "")
+	ctx, cancel := context.WithTimeout(liveMigrationCtx(), 5*time.Second)
+	defer cancel()
+	if _, err := s.beginMigrateSave(ctx, "tcp:127.0.0.1:9999", vc.MigrateOptions{}, true); err != nil {
+		t.Fatalf("beginMigrateSave: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	s.handleMigrationThawWorkload(rec, httptest.NewRequest(http.MethodPost, MigrationThawWorkloadURL, nil))
+	assert.Equal(t, http.StatusConflict, rec.Code)
+	assert.Equal(t, int32(0), thaws.Load(), "the workload stays frozen for the state being saved")
+
+	// Abandoning the save thaws it, and the endpoint then has nothing to do.
+	assert.NoError(t, s.AbandonMigrateSave(ctx))
+	assert.Equal(t, int32(1), thaws.Load())
 }
 
 func TestAbandonMigrateSaveThawsAFrozenWorkload(t *testing.T) {

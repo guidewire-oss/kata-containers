@@ -112,7 +112,8 @@ const (
 	// restored from a state saved with freezeWorkload. Until it is called
 	// the restored workload does not run, so the caller can give the
 	// restore up and restore the same saved state again. POST. Answers
-	// {"thawed":true}, or {"thawed":false} when nothing was frozen.
+	// {"thawed":true}, or {"thawed":false} when nothing was frozen, and
+	// 409 while a save is in progress.
 	MigrationThawWorkloadURL = "/migration/thaw-workload"
 	// === MigrationSetupSourceIPNATURL: DISABLED, kept here for reference ===
 	//
@@ -899,6 +900,13 @@ func (s *service) handleMigrationThawWorkload(w http.ResponseWriter, r *http.Req
 	}
 	if s.sandbox == nil {
 		http.Error(w, "sandbox not initialized on this shim", http.StatusServiceUnavailable)
+		return
+	}
+	// During a save the frozen workload is part of what is being saved: a
+	// thaw now would let it run while the saved state still says frozen.
+	// The save's own failure paths and abandon-save thaw it themselves.
+	if s.currentMigrationMode() == ModeMigratingOut {
+		http.Error(w, "a save is in progress: finalize or abandon it first", http.StatusConflict)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)

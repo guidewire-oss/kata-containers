@@ -438,9 +438,13 @@ func (s *Sandbox) FreezeWorkload(ctx context.Context) error {
 	return nil
 }
 
-// ThawWorkload delegates to ThawWorkloadFunc if set.
+// ThawWorkload delegates to ThawWorkloadCtxFunc, else ThawWorkloadFunc, if
+// set.
 func (s *Sandbox) ThawWorkload(ctx context.Context) error {
 	s.MockWorkloadFrozen = false
+	if s.ThawWorkloadCtxFunc != nil {
+		return s.ThawWorkloadCtxFunc(ctx)
+	}
 	if s.ThawWorkloadFunc != nil {
 		return s.ThawWorkloadFunc()
 	}

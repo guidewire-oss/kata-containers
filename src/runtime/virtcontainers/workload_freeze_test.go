@@ -26,10 +26,18 @@ type freezeAgent struct {
 	hangPause  map[string]bool
 	pauses     []string
 	resumes    []string
+	// pauseDeadlines holds how far away the deadline of each pause's
+	// context was; -1 when the context had none.
+	pauseDeadlines []time.Duration
 }
 
 func (a *freezeAgent) pauseContainer(ctx context.Context, _ *Sandbox, c Container) error {
 	a.pauses = append(a.pauses, c.id)
+	if d, ok := ctx.Deadline(); ok {
+		a.pauseDeadlines = append(a.pauseDeadlines, time.Until(d))
+	} else {
+		a.pauseDeadlines = append(a.pauseDeadlines, -1)
+	}
 	if a.hangPause[c.id] {
 		<-ctx.Done()
 		return ctx.Err()
@@ -168,4 +176,67 @@ func TestEnterContainerIsRefusedWhileTheWorkloadIsFrozen(t *testing.T) {
 
 	_, _, err := s.EnterContainer(context.Background(), "a", types.Cmd{})
 	assert.ErrorContains(t, err, "held frozen")
+}
+
+func TestFreezeWorkloadHasItsOwnDeadline(t *testing.T) {
+	// The caller's context has no deadline: the bound seen by the agent
+	// is the freeze's own.
+	s, a := freezeTestSandbox("a")
+	assert.NoError(t, s.FreezeWorkload(context.Background()))
+	if assert.Len(t, a.pauseDeadlines, 1) {
+		assert.Greater(t, a.pauseDeadlines[0], workloadFreezeTimeout-5*time.Second)
+		assert.LessOrEqual(t, a.pauseDeadlines[0], workloadFreezeTimeout)
+	}
+}
+
+func TestFreezeWorkloadThatCannotBeUndoneSaysSo(t *testing.T) {
+	s, a := freezeTestSandbox("a", "b", "c")
+	a.failPause["b"] = true
+	a.failResume["a"] = true
+
+	err := s.FreezeWorkload(context.Background())
+	assert.ErrorIs(t, err, ErrWorkloadPartlyFrozen)
+	assert.False(t, s.WorkloadFrozen(), "a partly frozen workload is not reported frozen")
+	assert.True(t, a.paused["a"], "a could not be resumed")
+
+	// A thaw retries exactly what was left paused.
+	a.failResume["a"] = false
+	a.resumes = nil
+	assert.NoError(t, s.ThawWorkload(context.Background()))
+	assert.Equal(t, []string{"a"}, a.resumes)
+	assert.False(t, a.paused["a"])
+	assert.ErrorIs(t, s.ThawWorkload(context.Background()), ErrWorkloadNotFrozen)
+}
+
+func TestFreezeWorkloadUndoesTheContainerWhosePauseFailed(t *testing.T) {
+	// A pause that timed out may still have taken effect in the guest.
+	s, a := freezeTestSandbox("a")
+	a.hangPause["a"] = true
+	a.paused["a"] = true
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	err := s.FreezeWorkload(ctx)
+	assert.Error(t, err)
+	assert.NotErrorIs(t, err, ErrWorkloadPartlyFrozen)
+	assert.Equal(t, []string{"a"}, a.resumes, "the undo runs after the freeze's context is done")
+	assert.False(t, a.paused["a"])
+}
+
+func TestFreezeWorkloadFirstClearsWhatAnEarlierOneLeftPaused(t *testing.T) {
+	s, a := freezeTestSandbox("a", "b")
+	a.failPause["b"] = true
+	a.failResume["a"] = true
+	assert.ErrorIs(t, s.FreezeWorkload(context.Background()), ErrWorkloadPartlyFrozen)
+
+	// Still stuck: the next freeze refuses again and pauses nothing.
+	a.pauses = nil
+	assert.ErrorIs(t, s.FreezeWorkload(context.Background()), ErrWorkloadPartlyFrozen)
+	assert.Empty(t, a.pauses)
+
+	// Once the guest answers, a freeze goes through.
+	a.failResume["a"], a.failPause["b"] = false, false
+	assert.NoError(t, s.FreezeWorkload(context.Background()))
+	assert.True(t, s.WorkloadFrozen())
+	assert.True(t, a.paused["a"] && a.paused["b"])
 }
