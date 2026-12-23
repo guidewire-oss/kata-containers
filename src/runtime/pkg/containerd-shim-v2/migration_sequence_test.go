@@ -1007,6 +1007,16 @@ func TestThawWorkloadIsRefusedWhileASaveIsInProgress(t *testing.T) {
 	assert.Equal(t, int32(1), thaws.Load())
 }
 
+func TestThawWorkloadNotStartedAnswersConflict(t *testing.T) {
+	mock := &vcmock.Sandbox{MockID: "sb", ThawWorkloadFunc: func() error {
+		return fmt.Errorf("%w: no answer", vc.ErrThawNotStarted)
+	}}
+	s := newMigrationTestService(t, mock, "")
+	rec := httptest.NewRecorder()
+	s.handleMigrationThawWorkload(rec, httptest.NewRequest(http.MethodPost, MigrationThawWorkloadURL, nil))
+	assert.Equal(t, http.StatusConflict, rec.Code, "nothing was resumed: the caller may restore the saved state again")
+}
+
 func TestAbandonMigrateSaveThawsAFrozenWorkload(t *testing.T) {
 	var freezes, thaws atomic.Int32
 	s := newMigrationTestService(t, saveMock(&freezes, &thaws, nil, nil), "")

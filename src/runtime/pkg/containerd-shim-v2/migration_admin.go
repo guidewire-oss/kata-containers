@@ -919,6 +919,11 @@ func (s *service) handleMigrationThawWorkload(w http.ResponseWriter, r *http.Req
 		_ = json.NewEncoder(w).Encode(map[string]bool{"thawed": true})
 	case errors.Is(err, vc.ErrWorkloadNotFrozen):
 		_ = json.NewEncoder(w).Encode(map[string]bool{"thawed": false})
+	case errors.Is(err, vc.ErrThawNotStarted):
+		// 409, like a thaw refused during a save: nothing was resumed and
+		// the workload is still frozen.
+		shimLog.WithError(err).Warn("handleMigrationThawWorkload: not started")
+		http.Error(w, fmt.Sprintf("thaw-workload not started: %v", err), http.StatusConflict)
 	default:
 		shimLog.WithError(err).Warn("handleMigrationThawWorkload: failed")
 		http.Error(w, fmt.Sprintf("thaw-workload failed: %v", err), http.StatusInternalServerError)

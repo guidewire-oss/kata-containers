@@ -45,6 +45,17 @@ type workloadFreeze struct {
 // to thaw.
 var ErrWorkloadNotFrozen = errors.New("workload is not frozen")
 
+// ErrThawNotStarted is returned by ThawWorkload when the guest did not
+// answer the check made before anything is resumed. Nothing was resumed and
+// the sandbox still reports the workload frozen, so a caller that restored
+// this guest from a saved state may still give it up and restore the same
+// state again.
+var ErrThawNotStarted = errors.New("thaw not started: the guest does not answer")
+
+// thawCheckTimeout bounds the check a thaw makes of the guest before it
+// resumes anything.
+const thawCheckTimeout = 5 * time.Second
+
 // ErrWorkloadPartlyFrozen is returned by FreezeWorkload when a freeze failed
 // and could not be undone: some container may still be paused. A save taken
 // now would restore with that container paused and nothing to say so, so the
@@ -166,10 +177,13 @@ func (s *Sandbox) WorkloadFrozen() bool {
 	return s.freeze.frozen
 }
 
-// ThawWorkload resumes every container through the in-guest agent. From
-// the moment it is called the workload may run, so the sandbox stops
-// reporting itself frozen even if a container fails to resume. The error
-// names the containers that did not; calling again retries only those.
+// ThawWorkload resumes every container through the in-guest agent. It first
+// checks that the guest answers: if it does not, nothing is resumed, the
+// sandbox goes on reporting the workload frozen and the error is
+// ErrThawNotStarted. Past that check the workload may run, so the sandbox
+// stops reporting itself frozen even if a container fails to resume. The
+// error then names the containers that did not; calling again retries only
+// those.
 func (s *Sandbox) ThawWorkload(ctx context.Context) error {
 	s.freeze.mu.Lock()
 	defer s.freeze.mu.Unlock()
@@ -177,6 +191,12 @@ func (s *Sandbox) ThawWorkload(ctx context.Context) error {
 		return ErrWorkloadNotFrozen
 	}
 	if s.freeze.frozen {
+		cctx, cancel := context.WithTimeout(ctx, thawCheckTimeout)
+		err := s.agent.check(cctx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrThawNotStarted, err)
+		}
 		s.freeze.frozen = false
 		s.freeze.unthawed = make(map[string]struct{})
 		for _, c := range s.thawTargets() {
