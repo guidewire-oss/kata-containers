@@ -240,3 +240,21 @@ func TestFreezeWorkloadFirstClearsWhatAnEarlierOneLeftPaused(t *testing.T) {
 	assert.True(t, s.WorkloadFrozen())
 	assert.True(t, a.paused["a"] && a.paused["b"])
 }
+
+func TestRemovedContainerIsNotRetriedByALaterThaw(t *testing.T) {
+	s, a := freezeTestSandbox("a", "b", "c")
+	a.failPause["b"] = true
+	a.failResume["a"] = true
+	assert.ErrorIs(t, s.FreezeWorkload(context.Background()), ErrWorkloadPartlyFrozen)
+
+	// "a" is removed while it is still on the retry list. A container that
+	// later takes the same id is a different workload and must be left alone.
+	old := s.containers["a"]
+	assert.NoError(t, s.removeContainer("a"))
+	s.containers["a"] = old
+	a.failResume["a"] = false
+	a.resumes = nil
+
+	assert.ErrorIs(t, s.ThawWorkload(context.Background()), ErrWorkloadNotFrozen)
+	assert.Empty(t, a.resumes)
+}

@@ -1966,6 +1966,7 @@ func (s *Sandbox) removeContainer(containerID string) error {
 	}
 
 	delete(s.containers, containerID)
+	s.forgetContainer(containerID)
 
 	return nil
 }

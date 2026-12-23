@@ -190,6 +190,15 @@ func (s *Sandbox) ThawWorkload(ctx context.Context) error {
 	return nil
 }
 
+// forgetContainer drops a container that is being removed from the set a
+// thaw retries, so that a later container with the same id is never resumed
+// or counted in its place.
+func (s *Sandbox) forgetContainer(id string) {
+	s.freeze.mu.Lock()
+	delete(s.freeze.unthawed, id)
+	s.freeze.mu.Unlock()
+}
+
 // resumeUnthawed resumes the containers in freeze.unthawed and drops each
 // one that resumed, or was not paused, from the set. The caller holds
 // freeze.mu.
