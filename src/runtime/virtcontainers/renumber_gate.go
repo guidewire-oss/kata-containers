@@ -84,6 +84,13 @@ func (g *renumberGate) run(ctx context.Context, fn func(context.Context) error) 
 	}
 }
 
+// inFlight reports whether a renumber is running right now.
+func (g *renumberGate) inFlight() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.cur != nil
+}
+
 // startAsync reports whether the caller may start the background retry loop,
 // and marks it running if so. The caller must call asyncDone when it ends.
 func (g *renumberGate) startAsync() bool {

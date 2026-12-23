@@ -151,6 +151,31 @@ func TestRenumberGateWaitEndsWithTheContext(t *testing.T) {
 	assert.False(called)
 }
 
+func TestRenumberGateInFlight(t *testing.T) {
+	assert := assert.New(t)
+	var g renumberGate
+	assert.False(g.inFlight(), "nothing has run yet")
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, err := g.run(context.Background(), func(context.Context) error {
+			close(started)
+			<-release
+			return errors.New("the guest did not answer")
+		})
+		assert.Error(err)
+	}()
+
+	<-started
+	assert.True(g.inFlight(), "a renumber is running")
+	close(release)
+	<-done
+	assert.False(g.inFlight(), "a failed renumber is over too")
+}
+
 func TestRenumberGateAllowsOneBackgroundLoop(t *testing.T) {
 	assert := assert.New(t)
 	var g renumberGate
