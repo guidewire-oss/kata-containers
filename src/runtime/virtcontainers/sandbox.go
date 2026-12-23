@@ -4050,7 +4050,18 @@ func (s *Sandbox) PairAgentAfterMigration(ctx context.Context) error {
 		// Drop any stale client state from the source sandbox that
 		// might have been carried in via Restore(). Next sendReq
 		// dials fresh against the new URL.
-		if k.client != nil {
+		//
+		// Not while a renumber is in flight. Pairing is requested again
+		// by whatever drives the migration, a few milliseconds after the
+		// runtime paired itself and started the renumber. Closing the
+		// client then fails that renumber on the runtime side only: the
+		// guest goes on reconfiguring its interface, the gate is free
+		// again, and the next request reaches the guest in the middle
+		// of the first. A renumber in flight is using a connection that
+		// was dialled after the first pairing, so it is not stale.
+		if s.renumber.inFlight() {
+			s.Logger().Warn("PairAgentAfterMigration: a guest renumber is in flight; keeping its agent connection")
+		} else if k.client != nil {
 			_ = k.disconnect(ctx)
 		}
 		if err := k.setAgentURL(); err != nil {
