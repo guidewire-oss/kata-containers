@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -89,6 +90,9 @@ func (s *Sandbox) thawTargets() []*Container {
 		}
 		out = append(out, c)
 	}
+	// In id order, so a freeze, its undo and their logs do not depend on
+	// the order of a map.
+	sort.Slice(out, func(i, j int) bool { return out[i].id < out[j].id })
 	return out
 }
 
