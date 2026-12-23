@@ -317,7 +317,16 @@ impl Container for LinuxContainer {
             ));
         }
 
-        self.cgroup_manager.as_ref().freeze(FreezerState::Frozen)?;
+        if let Err(e) = self.cgroup_manager.as_ref().freeze(FreezerState::Frozen) {
+            // A freeze that fails may still have taken effect in part. The
+            // status stays as it was, so undo it: a container that is frozen
+            // while its status says running would accept a new process, see
+            // start(), and could not be resumed.
+            if let Err(te) = self.cgroup_manager.as_ref().freeze(FreezerState::Thawed) {
+                warn!(self.logger, "pause failed and could not be undone: {:?}", te);
+            }
+            return Err(e);
+        }
 
         self.status.transition(ContainerState::Paused);
 
