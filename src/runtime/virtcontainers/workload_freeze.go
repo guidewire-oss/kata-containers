@@ -50,9 +50,13 @@ var ErrWorkloadNotFrozen = errors.New("workload is not frozen")
 // caller must not save. ThawWorkload retries the containers concerned.
 var ErrWorkloadPartlyFrozen = errors.New("workload left partly frozen")
 
-// workloadFreezeTimeout bounds the freeze, and the undo of a failed one.
-// Freezing is a write to a cgroup file in the guest. A guest that cannot
-// do it in this time is not going to, and the save must not wait for it.
+// workloadFreezeTimeout bounds the freeze, and separately the undo of a
+// failed one. Freezing is a write to a cgroup file in the guest. A guest
+// that cannot do it in this time is not going to, and the save must not
+// wait for it. The undo cannot share that budget: after a timeout nothing
+// of it is left, and a freeze given up without an undo would leave
+// containers paused. A freeze that fails can therefore take up to twice
+// this long; one that succeeds, at most this long.
 const workloadFreezeTimeout = 10 * time.Second
 
 // freezeTargets returns the containers to freeze: the workload containers

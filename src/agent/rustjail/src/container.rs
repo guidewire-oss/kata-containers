@@ -982,7 +982,9 @@ impl BaseContainer for LinuxContainer {
         // cgroup and stops before it reports back. This call would then
         // wait for it forever, and the caller holds the sandbox lock, so no
         // later request could run, the resume included. Refuse instead.
-        if self.status() == ContainerState::Paused {
+        // An exec is refused earlier, before its I/O is set up; this covers
+        // every other caller.
+        if self.is_paused() {
             return Err(anyhow!(
                 "cannot start a process in a paused container: resume it first"
             ));
@@ -1776,6 +1778,12 @@ fn setid(uid: Uid, gid: Gid) -> Result<()> {
 }
 
 impl LinuxContainer {
+    /// Reports whether the container is paused. A process cannot be
+    /// started in it until it is resumed, see start().
+    pub fn is_paused(&self) -> bool {
+        self.status() == ContainerState::Paused
+    }
+
     pub fn new<T: Into<String> + Display + Clone>(
         id: T,
         base: T,
