@@ -1,0 +1,138 @@
+// Copyright (c) 2026 Kata Contributors
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+
+package virtcontainers
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+)
+
+// workloadFreeze records whether the sandbox's containers are held frozen
+// across a save and the restore that follows it.
+//
+// A guest restored from a saved state runs before whoever drives the restore
+// knows that it is reachable. If the restore is then given up, a second
+// restore from the same saved state would start from memory that no longer
+// matches what the first guest wrote to its volumes. Freezing the containers
+// before the save, and thawing them only on request after the restore, keeps
+// the workload from writing anything until the restore is confirmed, so the
+// saved state stays good for another restore until then.
+//
+// The freeze uses the in-guest agent's container pause, which leaves the
+// container state machine untouched: the containers stay "running" for
+// every caller, they just do not get scheduled.
+type workloadFreeze struct {
+	mu sync.Mutex
+	// frozen is true from a successful freeze, or from a restore of a
+	// state saved frozen, until a thaw has been asked for.
+	frozen bool
+	// unthawed holds the containers a thaw could not resume, so that a
+	// later thaw retries exactly those.
+	unthawed map[string]struct{}
+}
+
+// ErrWorkloadNotFrozen is returned by ThawWorkload when there is nothing
+// to thaw.
+var ErrWorkloadNotFrozen = errors.New("workload is not frozen")
+
+// freezeTargets returns the containers to freeze or thaw. The caller holds
+// no sandbox lock: the set of containers does not change during a save or
+// the wiring of a restore.
+func (s *Sandbox) freezeTargets() []*Container {
+	out := make([]*Container, 0, len(s.containers))
+	for _, c := range s.containers {
+		if c != nil {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// FreezeWorkload pauses every container through the in-guest agent. It is
+// all or nothing: if one container cannot be paused, the ones already
+// paused are resumed and the error is returned, leaving the workload
+// running as before.
+func (s *Sandbox) FreezeWorkload(ctx context.Context) error {
+	s.freeze.mu.Lock()
+	defer s.freeze.mu.Unlock()
+	if s.freeze.frozen {
+		return nil
+	}
+	var done []*Container
+	for _, c := range s.freezeTargets() {
+		if err := s.agent.pauseContainer(ctx, s, *c); err != nil {
+			for _, d := range done {
+				if rerr := s.agent.resumeContainer(ctx, s, *d); rerr != nil {
+					s.Logger().WithError(rerr).WithField("container", d.id).
+						Error("FreezeWorkload: could not resume a container after a failed freeze")
+				}
+			}
+			return fmt.Errorf("pause container %s: %w", c.id, err)
+		}
+		done = append(done, c)
+	}
+	s.freeze.frozen = true
+	s.Logger().WithField("containers", len(done)).Warn("FreezeWorkload: workload frozen")
+	return nil
+}
+
+// MarkWorkloadFrozen records that this sandbox was restored from a state
+// saved with its workload frozen.
+func (s *Sandbox) MarkWorkloadFrozen() {
+	s.freeze.mu.Lock()
+	s.freeze.frozen = true
+	s.freeze.mu.Unlock()
+}
+
+// WorkloadFrozen reports whether the workload is held frozen and no thaw
+// has been asked for yet.
+func (s *Sandbox) WorkloadFrozen() bool {
+	s.freeze.mu.Lock()
+	defer s.freeze.mu.Unlock()
+	return s.freeze.frozen
+}
+
+// ThawWorkload resumes every container through the in-guest agent. From
+// the moment it is called the workload may run, so the sandbox stops
+// reporting itself frozen even if a container fails to resume. The error
+// names the containers that did not; calling again retries only those.
+func (s *Sandbox) ThawWorkload(ctx context.Context) error {
+	s.freeze.mu.Lock()
+	defer s.freeze.mu.Unlock()
+	if !s.freeze.frozen && len(s.freeze.unthawed) == 0 {
+		return ErrWorkloadNotFrozen
+	}
+	if s.freeze.frozen {
+		s.freeze.frozen = false
+		s.freeze.unthawed = make(map[string]struct{})
+		for _, c := range s.freezeTargets() {
+			s.freeze.unthawed[c.id] = struct{}{}
+		}
+	}
+	var failed []string
+	var firstErr error
+	for _, c := range s.freezeTargets() {
+		if _, ok := s.freeze.unthawed[c.id]; !ok {
+			continue
+		}
+		if err := s.agent.resumeContainer(ctx, s, *c); err != nil {
+			failed = append(failed, c.id)
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		delete(s.freeze.unthawed, c.id)
+	}
+	if firstErr != nil {
+		return fmt.Errorf("resume containers %v: %w", failed, firstErr)
+	}
+	s.freeze.unthawed = nil
+	s.Logger().Warn("ThawWorkload: workload thawed")
+	return nil
+}

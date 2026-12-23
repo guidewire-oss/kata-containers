@@ -108,6 +108,12 @@ const (
 	// to renumber-guest and wire-workload-io. Idempotent: re-running when
 	// already paired/Running is a no-op.
 	MigrationPairAgentURL = "/migration/pair-agent"
+	// MigrationThawWorkloadURL resumes the containers of a guest that was
+	// restored from a state saved with freezeWorkload. Until it is called
+	// the restored workload does not run, so the caller can give the
+	// restore up and restore the same saved state again. POST. Answers
+	// {"thawed":true}, or {"thawed":false} when nothing was frozen.
+	MigrationThawWorkloadURL = "/migration/thaw-workload"
 	// === MigrationSetupSourceIPNATURL: DISABLED, kept here for reference ===
 	//
 	// Used to install an iptables SNAT rule in the dest pod netns that
@@ -266,6 +272,11 @@ type MigrationSaveRequest struct {
 	// which a single migration channel cannot. The restore side must
 	// pass the same capability to /migration/in.
 	SkipSharedMemory bool `json:"skipSharedMemory,omitempty"`
+
+	// FreezeWorkload pauses the containers through the in-guest agent
+	// before the save. A guest restored from the saved state then keeps
+	// its workload frozen until MigrationThawWorkloadURL is called.
+	FreezeWorkload bool `json:"freezeWorkload,omitempty"`
 }
 
 // migrationCapIgnoreShared is the QMP capability SkipSharedMemory maps to.
@@ -434,7 +445,11 @@ type MigrationStatusResponse struct {
 	// the dual identity without walking /run/vc. Always present when the
 	// sandbox is initialized; empty during early shim startup.
 	SandboxContainerdID string `json:"sandboxContainerdID,omitempty"`
-	SandboxInternalID   string `json:"sandboxInternalID,omitempty"`
+	// WorkloadFrozen is true while the containers are held frozen across
+	// a save and restore and no thaw has been asked for. See
+	// MigrationThawWorkloadURL.
+	WorkloadFrozen    bool   `json:"workloadFrozen,omitempty"`
+	SandboxInternalID string `json:"sandboxInternalID,omitempty"`
 }
 
 // MigrationTopologyRequest is the body for POST /migration/topology.
@@ -498,6 +513,7 @@ func (s *service) registerMigrationAdminHandlers(m *http.ServeMux) {
 	m.HandleFunc(MigrationShareWorkloadRootfsURL, s.handleMigrationShareWorkloadRootfs)
 	m.HandleFunc(MigrationWireWorkloadIOURL, s.handleMigrationWireWorkloadIO)
 	m.HandleFunc(MigrationPairAgentURL, s.handleMigrationPairAgent)
+	m.HandleFunc(MigrationThawWorkloadURL, s.handleMigrationThawWorkload)
 	m.HandleFunc(MigrationContinueURL, s.handleMigrationContinue)
 	// SetupSourceIPNAT endpoint is intentionally NOT registered — see
 	// the MigrationSetupSourceIPNATURL block above (and the matching
@@ -875,6 +891,32 @@ func (s *service) handleMigrationRenumberGuest(w http.ResponseWriter, r *http.Re
 // container state machine at its zero value, so the agent rejects exec/logs
 // with "Invalid container id" and traffic to the renumbered IP never settles.
 // Calling it here makes the re-pair deterministic. Idempotent.
+// handleMigrationThawWorkload serves MigrationThawWorkloadURL.
+func (s *service) handleMigrationThawWorkload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.sandbox == nil {
+		http.Error(w, "sandbox not initialized on this shim", http.StatusServiceUnavailable)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	err := s.sandbox.ThawWorkload(ctx)
+	w.Header().Set("Content-Type", "application/json")
+	switch {
+	case err == nil:
+		shimLog.Warn("handleMigrationThawWorkload: workload thawed")
+		_ = json.NewEncoder(w).Encode(map[string]bool{"thawed": true})
+	case errors.Is(err, vc.ErrWorkloadNotFrozen):
+		_ = json.NewEncoder(w).Encode(map[string]bool{"thawed": false})
+	default:
+		shimLog.WithError(err).Warn("handleMigrationThawWorkload: failed")
+		http.Error(w, fmt.Sprintf("thaw-workload failed: %v", err), http.StatusInternalServerError)
+	}
+}
+
 func (s *service) handleMigrationPairAgent(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -989,7 +1031,7 @@ func (s *service) handleMigrationSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := experimental.ContextWithExp(r.Context(), []string{LiveMigrationFeature.Name})
-	state, err := s.BeginMigrateSave(ctx, "tcp:"+req.SinkAddr, saveMigrateOptions(req))
+	state, err := s.beginMigrateSave(ctx, "tcp:"+req.SinkAddr, saveMigrateOptions(req), req.FreezeWorkload)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -1102,6 +1144,7 @@ func (s *service) handleMigrationStatus(w http.ResponseWriter, r *http.Request) 
 		// Lets the orchestrator correlate the two without walking /run/vc.
 		resp.SandboxContainerdID = s.sandbox.ContainerdID()
 		resp.SandboxInternalID = s.sandbox.InternalID()
+		resp.WorkloadFrozen = s.sandbox.WorkloadFrozen()
 		status, err := s.sandbox.GetMigrationStatus(r.Context())
 		if err == nil {
 			resp.HypervisorPhase = status.Phase

@@ -426,6 +426,33 @@ func (s *Sandbox) PauseVM(ctx context.Context) error {
 	return nil
 }
 
+// FreezeWorkload delegates to FreezeWorkloadFunc if set, and records the
+// freeze so WorkloadFrozen reflects it.
+func (s *Sandbox) FreezeWorkload(ctx context.Context) error {
+	if s.FreezeWorkloadFunc != nil {
+		if err := s.FreezeWorkloadFunc(); err != nil {
+			return err
+		}
+	}
+	s.MockWorkloadFrozen = true
+	return nil
+}
+
+// ThawWorkload delegates to ThawWorkloadFunc if set.
+func (s *Sandbox) ThawWorkload(ctx context.Context) error {
+	s.MockWorkloadFrozen = false
+	if s.ThawWorkloadFunc != nil {
+		return s.ThawWorkloadFunc()
+	}
+	return nil
+}
+
+// MarkWorkloadFrozen records a restore from a state saved frozen.
+func (s *Sandbox) MarkWorkloadFrozen() { s.MockWorkloadFrozen = true }
+
+// WorkloadFrozen reports the recorded freeze.
+func (s *Sandbox) WorkloadFrozen() bool { return s.MockWorkloadFrozen }
+
 // ResumeVM delegates to ResumeVMFunc if set.
 func (s *Sandbox) ResumeVM(ctx context.Context) error {
 	if s.ResumeVMFunc != nil {

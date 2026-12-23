@@ -262,6 +262,9 @@ type Sandbox struct {
 
 	containers map[string]*Container
 
+	// freeze tracks a workload held frozen across a save and restore.
+	freeze workloadFreeze
+
 	// id is the CRI sandbox ID assigned by containerd. Used for all
 	// containerd-facing bookkeeping (OCI bundle path, CRI events,
 	// logging that needs to correlate with containerd's view).
