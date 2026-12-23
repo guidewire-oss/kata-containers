@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"sync"
 	"syscall"
 
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/api"
@@ -425,6 +426,60 @@ func (s *Sandbox) PauseVM(ctx context.Context) error {
 	}
 	return nil
 }
+
+// FreezeWorkload delegates to FreezeWorkloadFunc if set, and records the
+// freeze so WorkloadFrozen reflects it.
+func (s *Sandbox) FreezeWorkload(ctx context.Context) error {
+	if s.FreezeWorkloadFunc != nil {
+		if err := s.FreezeWorkloadFunc(); err != nil {
+			return err
+		}
+	}
+	s.setWorkloadFrozen(true)
+	return nil
+}
+
+// setWorkloadFrozen records the freeze state and returns the previous one.
+// Save and status requests reach the mock from different goroutines.
+func (s *Sandbox) setWorkloadFrozen(v bool) bool {
+	mockFreezeMu.Lock()
+	defer mockFreezeMu.Unlock()
+	was := s.MockWorkloadFrozen
+	s.MockWorkloadFrozen = v
+	return was
+}
+
+// ThawWorkload delegates to ThawWorkloadCtxFunc, else ThawWorkloadFunc, if
+// set.
+// With neither set it answers as the real sandbox does: nil after a freeze,
+// vc.ErrWorkloadNotFrozen when there was nothing to thaw.
+func (s *Sandbox) ThawWorkload(ctx context.Context) error {
+	was := s.setWorkloadFrozen(false)
+	if s.ThawWorkloadCtxFunc != nil {
+		return s.ThawWorkloadCtxFunc(ctx)
+	}
+	if s.ThawWorkloadFunc != nil {
+		return s.ThawWorkloadFunc()
+	}
+	if !was {
+		return vc.ErrWorkloadNotFrozen
+	}
+	return nil
+}
+
+// MarkWorkloadFrozen records a restore from a state saved frozen.
+func (s *Sandbox) MarkWorkloadFrozen() { s.setWorkloadFrozen(true) }
+
+// WorkloadFrozen reports the recorded freeze.
+func (s *Sandbox) WorkloadFrozen() bool {
+	mockFreezeMu.Lock()
+	defer mockFreezeMu.Unlock()
+	return s.MockWorkloadFrozen
+}
+
+// mockFreezeMu guards MockWorkloadFrozen of every mock sandbox. It is one
+// lock for the package because tests copy Sandbox values.
+var mockFreezeMu sync.Mutex
 
 // ResumeVM delegates to ResumeVMFunc if set.
 func (s *Sandbox) ResumeVM(ctx context.Context) error {

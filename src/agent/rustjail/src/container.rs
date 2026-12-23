@@ -317,7 +317,19 @@ impl Container for LinuxContainer {
             ));
         }
 
-        self.cgroup_manager.as_ref().freeze(FreezerState::Frozen)?;
+        if let Err(e) = self.cgroup_manager.as_ref().freeze(FreezerState::Frozen) {
+            // A freeze that fails may still have taken effect in part. The
+            // status stays as it was, so undo it: a container that is frozen
+            // while its status says running would accept a new process, see
+            // start(), and could not be resumed.
+            if let Err(te) = self.cgroup_manager.as_ref().freeze(FreezerState::Thawed) {
+                warn!(
+                    self.logger,
+                    "pause failed and could not be undone: {:?}", te
+                );
+            }
+            return Err(e);
+        }
 
         self.status.transition(ContainerState::Paused);
 
@@ -976,6 +988,18 @@ impl BaseContainer for LinuxContainer {
         // Check if exec_id is already in use to prevent collisions
         if self.processes.contains_key(p.exec_id.as_str()) {
             return Err(anyhow!("exec_id '{}' already exists", p.exec_id));
+        }
+
+        // A process started in a paused container is moved into a frozen
+        // cgroup and stops before it reports back. This call would then
+        // wait for it forever, and the caller holds the sandbox lock, so no
+        // later request could run, the resume included. Refuse instead.
+        // An exec is refused earlier, before its I/O is set up; this covers
+        // every other caller.
+        if self.is_paused() {
+            return Err(anyhow!(
+                "cannot start a process in a paused container: resume it first"
+            ));
         }
 
         let tty = p.tty;
@@ -1766,6 +1790,12 @@ fn setid(uid: Uid, gid: Gid) -> Result<()> {
 }
 
 impl LinuxContainer {
+    /// Reports whether the container is paused. A process cannot be
+    /// started in it until it is resumed, see start().
+    pub fn is_paused(&self) -> bool {
+        self.status() == ContainerState::Paused
+    }
+
     pub fn new<T: Into<String> + Display + Clone>(
         id: T,
         base: T,
@@ -2277,6 +2307,25 @@ mod tests {
             .start(Process::new(&sl(), &oci_process, "123", true, 1, None).unwrap())
             .await;
         assert!(format!("{:?}", ret).contains("no process config"));
+    }
+
+    #[tokio::test]
+    async fn test_linuxcontainer_start_paused() {
+        // A process started in a paused container would be frozen before it
+        // reports back; the start must be refused before anything is forked.
+        let (c, _dir) = new_linux_container();
+        let mut c = c.unwrap();
+        c.status.transition(ContainerState::Paused);
+        let mut oci_process = oci::Process::default();
+        oci_process.set_capabilities(None);
+        let ret = c
+            .start(Process::new(&sl(), &oci_process, "123", false, 1, None).unwrap())
+            .await;
+        assert!(
+            format!("{:?}", ret).contains("paused container"),
+            "Expecting a refusal, Got {:?}",
+            ret
+        );
     }
 
     #[tokio::test]

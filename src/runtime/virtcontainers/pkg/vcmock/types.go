@@ -97,6 +97,10 @@ type Sandbox struct {
 	DumpStateFunc                  func() (persistapi.SandboxState, error)
 	PauseVMFunc                    func() error
 	ResumeVMFunc                   func() error
+	FreezeWorkloadFunc             func() error
+	ThawWorkloadFunc               func() error
+	ThawWorkloadCtxFunc            func(ctx context.Context) error
+	MockWorkloadFrozen             bool
 	CheckAgentFunc                 func() error
 	SyncGuestClockFunc             func() error
 	AgentReachableFunc             func() bool

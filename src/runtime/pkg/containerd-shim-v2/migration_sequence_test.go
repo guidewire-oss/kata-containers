@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -872,6 +873,160 @@ func TestBeginMigrateSaveHappyPath(t *testing.T) {
 	assert.Equal(t, ModeSaved, s.currentMigrationMode(),
 		"FinalizeMigrateSave terminates the save in Saved — pod delete runs normal teardown, no orphans")
 	assert.Equal(t, int32(0), resumeCalls.Load(), "finalize must not resume the guest")
+}
+
+// saveMock returns a sandbox mock whose save completes, counting freezes
+// and thaws.
+func saveMock(freezes, thaws *atomic.Int32, freezeErr, migrateErr error) *vcmock.Sandbox {
+	return &vcmock.Sandbox{
+		MockID:             "sb",
+		FreezeWorkloadFunc: func() error { freezes.Add(1); return freezeErr },
+		ThawWorkloadFunc:   func() error { thaws.Add(1); return nil },
+		MigrateOutFunc:     func(string, vc.MigrateOptions) error { return migrateErr },
+		GetMigrationStatusFunc: func() (vc.MigrationStatus, error) {
+			return vc.MigrationStatus{Phase: "completed"}, nil
+		},
+	}
+}
+
+func TestBeginMigrateSaveFreezesWorkloadWhenAsked(t *testing.T) {
+	var freezes, thaws atomic.Int32
+	s := newMigrationTestService(t, saveMock(&freezes, &thaws, nil, nil), "")
+	ctx, cancel := context.WithTimeout(liveMigrationCtx(), 5*time.Second)
+	defer cancel()
+
+	state, err := s.beginMigrateSave(ctx, "tcp:127.0.0.1:9999", vc.MigrateOptions{}, true)
+	if err != nil {
+		t.Fatalf("beginMigrateSave: %v", err)
+	}
+	assert.Equal(t, int32(1), freezes.Load())
+	assert.Equal(t, int32(0), thaws.Load(), "a successful save leaves the workload frozen")
+	assert.True(t, stateWorkloadFrozen(state), "the returned state says the workload is frozen")
+
+	// The restoring side reads the marker from the state it is handed.
+	dst := newMigrationTestService(t, &vcmock.Sandbox{MockID: "dst"}, "")
+	assert.NoError(t, dst.applyIncomingSandboxState(ctx, state))
+	assert.True(t, dst.incomingWorkloadFrozen.Load())
+}
+
+func TestBeginMigrateSaveDoesNotFreezeByDefault(t *testing.T) {
+	var freezes, thaws atomic.Int32
+	s := newMigrationTestService(t, saveMock(&freezes, &thaws, nil, nil), "")
+	ctx, cancel := context.WithTimeout(liveMigrationCtx(), 5*time.Second)
+	defer cancel()
+
+	state, err := s.BeginMigrateSave(ctx, "tcp:127.0.0.1:9999", vc.MigrateOptions{})
+	if err != nil {
+		t.Fatalf("BeginMigrateSave: %v", err)
+	}
+	assert.Equal(t, int32(0), freezes.Load())
+	assert.False(t, stateWorkloadFrozen(state))
+}
+
+func TestBeginMigrateSaveGoesOnUnfrozenWhenFreezeFails(t *testing.T) {
+	var freezes, thaws atomic.Int32
+	s := newMigrationTestService(t, saveMock(&freezes, &thaws, errors.New("agent refused"), nil), "")
+	ctx, cancel := context.WithTimeout(liveMigrationCtx(), 5*time.Second)
+	defer cancel()
+
+	state, err := s.beginMigrateSave(ctx, "tcp:127.0.0.1:9999", vc.MigrateOptions{}, true)
+	if err != nil {
+		t.Fatalf("beginMigrateSave: %v", err)
+	}
+	assert.False(t, stateWorkloadFrozen(state), "a state saved unfrozen must not claim otherwise")
+	assert.Equal(t, int32(0), thaws.Load())
+}
+
+func TestBeginMigrateSaveThawsWhenTheSaveFails(t *testing.T) {
+	var freezes, thaws atomic.Int32
+	s := newMigrationTestService(t, saveMock(&freezes, &thaws, nil, errors.New("QMP migrate refused")), "")
+	ctx, cancel := context.WithTimeout(liveMigrationCtx(), 5*time.Second)
+	defer cancel()
+
+	_, err := s.beginMigrateSave(ctx, "tcp:127.0.0.1:9999", vc.MigrateOptions{}, true)
+	assert.Error(t, err)
+	assert.Equal(t, int32(1), thaws.Load(), "a failed save leaves the guest running, so it must be thawed")
+	assert.Equal(t, ModeOwner, s.currentMigrationMode())
+}
+
+func TestBeginMigrateSaveStopsWhenAFailedFreezeCannotBeUndone(t *testing.T) {
+	var freezes, thaws atomic.Int32
+	partly := fmt.Errorf("pause container b: timeout: %w", vc.ErrWorkloadPartlyFrozen)
+	migrated := false
+	mock := saveMock(&freezes, &thaws, partly, nil)
+	mock.MigrateOutFunc = func(string, vc.MigrateOptions) error { migrated = true; return nil }
+	s := newMigrationTestService(t, mock, "")
+	ctx, cancel := context.WithTimeout(liveMigrationCtx(), 5*time.Second)
+	defer cancel()
+
+	_, err := s.beginMigrateSave(ctx, "tcp:127.0.0.1:9999", vc.MigrateOptions{}, true)
+	assert.ErrorIs(t, err, vc.ErrWorkloadPartlyFrozen)
+	assert.False(t, migrated, "a guest with a container left paused must not be saved")
+	assert.Equal(t, ModeOwner, s.currentMigrationMode())
+}
+
+func TestBeginMigrateSaveThawsWithALiveContextWhenTheSaveWasCancelled(t *testing.T) {
+	var freezes, thaws atomic.Int32
+	ctx, cancel := context.WithCancel(liveMigrationCtx())
+	mock := saveMock(&freezes, &thaws, nil, nil)
+	// The save is cancelled while it streams out.
+	mock.MigrateOutFunc = func(string, vc.MigrateOptions) error { cancel(); return context.Canceled }
+	var thawCtxErr error
+	var thawHadDeadline bool
+	mock.ThawWorkloadCtxFunc = func(tctx context.Context) error {
+		thaws.Add(1)
+		thawCtxErr = tctx.Err()
+		_, thawHadDeadline = tctx.Deadline()
+		return nil
+	}
+	s := newMigrationTestService(t, mock, "")
+
+	_, err := s.beginMigrateSave(ctx, "tcp:127.0.0.1:9999", vc.MigrateOptions{}, true)
+	assert.Error(t, err)
+	assert.Equal(t, int32(1), thaws.Load())
+	assert.NoError(t, thawCtxErr, "the thaw must not inherit the cancelled save context")
+	assert.True(t, thawHadDeadline, "the thaw is bounded")
+}
+
+func TestThawWorkloadIsRefusedWhileASaveIsInProgress(t *testing.T) {
+	var freezes, thaws atomic.Int32
+	s := newMigrationTestService(t, saveMock(&freezes, &thaws, nil, nil), "")
+	ctx, cancel := context.WithTimeout(liveMigrationCtx(), 5*time.Second)
+	defer cancel()
+	if _, err := s.beginMigrateSave(ctx, "tcp:127.0.0.1:9999", vc.MigrateOptions{}, true); err != nil {
+		t.Fatalf("beginMigrateSave: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	s.handleMigrationThawWorkload(rec, httptest.NewRequest(http.MethodPost, MigrationThawWorkloadURL, nil))
+	assert.Equal(t, http.StatusConflict, rec.Code)
+	assert.Equal(t, int32(0), thaws.Load(), "the workload stays frozen for the state being saved")
+
+	// Abandoning the save thaws it, and the endpoint then has nothing to do.
+	assert.NoError(t, s.AbandonMigrateSave(ctx))
+	assert.Equal(t, int32(1), thaws.Load())
+}
+
+func TestAbandonMigrateSaveThawsAFrozenWorkload(t *testing.T) {
+	var freezes, thaws atomic.Int32
+	s := newMigrationTestService(t, saveMock(&freezes, &thaws, nil, nil), "")
+	ctx, cancel := context.WithTimeout(liveMigrationCtx(), 5*time.Second)
+	defer cancel()
+
+	if _, err := s.beginMigrateSave(ctx, "tcp:127.0.0.1:9999", vc.MigrateOptions{}, true); err != nil {
+		t.Fatalf("beginMigrateSave: %v", err)
+	}
+	assert.NoError(t, s.AbandonMigrateSave(ctx))
+	assert.Equal(t, int32(1), thaws.Load())
+}
+
+func TestStateWorkloadFrozenMarker(t *testing.T) {
+	assert.False(t, stateWorkloadFrozen([]byte(`{"State":"running"}`)))
+	assert.False(t, stateWorkloadFrozen([]byte(`not json`)))
+	marked, err := markStateWorkloadFrozen([]byte(`{"State":"running"}`))
+	assert.NoError(t, err)
+	assert.True(t, stateWorkloadFrozen(marked))
+	assert.Contains(t, string(marked), `"State":"running"`, "the marker is added beside the existing fields")
 }
 
 func TestFinalizeMigrateSaveRejectsWithoutPriorSave(t *testing.T) {

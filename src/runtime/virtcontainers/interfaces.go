@@ -130,6 +130,15 @@ type VCSandbox interface {
 	// pass.
 	PauseVM(ctx context.Context) error
 
+	// FreezeWorkload pauses every container through the in-guest
+	// agent before a save, so that a guest restored from that save
+	// writes nothing until ThawWorkload. MarkWorkloadFrozen records,
+	// on the restoring side, that the saved state was taken frozen.
+	FreezeWorkload(ctx context.Context) error
+	ThawWorkload(ctx context.Context) error
+	MarkWorkloadFrozen()
+	WorkloadFrozen() bool
+
 	// ResumeVM unpauses a guest that was previously paused via
 	// PauseVM or that started with "-S" (e.g. via the
 	// IncomingMigrationURI boot path). Used by the live migration

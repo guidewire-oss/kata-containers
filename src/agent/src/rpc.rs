@@ -517,6 +517,21 @@ impl AgentService {
         };
 
         let mut sandbox = self.sandbox.lock().await;
+
+        // A process started in a paused container stops as soon as it is
+        // moved into the container's frozen cgroup, and this request would
+        // wait for it with the sandbox lock held. Refuse it before any pipe
+        // is created for it, so a refused exec leaves nothing behind.
+        if sandbox
+            .get_container(&cid)
+            .map(|c| c.is_paused())
+            .unwrap_or(false)
+        {
+            return Err(anyhow!(
+                "cannot start a process in a paused container: resume it first"
+            ));
+        }
+
         let mut process = req
             .process
             .into_option()
