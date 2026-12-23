@@ -24,6 +24,8 @@ type freezeAgent struct {
 	failPause  map[string]bool
 	failResume map[string]bool
 	hangPause  map[string]bool
+	failCheck  bool
+	checks     int
 	pauses     []string
 	resumes    []string
 	// pauseDeadlines holds how far away the deadline of each pause's
@@ -46,6 +48,14 @@ func (a *freezeAgent) pauseContainer(ctx context.Context, _ *Sandbox, c Containe
 		return errors.New("pause refused")
 	}
 	a.paused[c.id] = true
+	return nil
+}
+
+func (a *freezeAgent) check(ctx context.Context) error {
+	a.checks++
+	if a.failCheck {
+		return errors.New("the guest does not answer")
+	}
 	return nil
 }
 
@@ -115,6 +125,38 @@ func TestThawWorkloadRetriesOnlyWhatFailed(t *testing.T) {
 	assert.NoError(t, s.ThawWorkload(context.Background()))
 	assert.Equal(t, []string{"b"}, a.resumes, "the retry resumes only the container that failed")
 	assert.False(t, a.paused["b"])
+}
+
+func TestThawWorkloadDoesNotStartOnAGuestThatDoesNotAnswer(t *testing.T) {
+	s, a := freezeTestSandbox("a", "b")
+	a.paused["a"], a.paused["b"] = true, true
+	s.MarkWorkloadFrozen()
+	a.failCheck = true
+
+	err := s.ThawWorkload(context.Background())
+	assert.ErrorIs(t, err, ErrThawNotStarted)
+	assert.True(t, s.WorkloadFrozen(), "nothing was resumed, so the workload is still frozen")
+	assert.Empty(t, a.resumes, "no resume is sent to a guest that does not answer")
+
+	a.failCheck = false
+	assert.NoError(t, s.ThawWorkload(context.Background()))
+	assert.False(t, s.WorkloadFrozen())
+	assert.False(t, a.paused["a"])
+	assert.False(t, a.paused["b"])
+}
+
+func TestThawWorkloadRetryOfAStartedThawIsNotReportedAsNotStarted(t *testing.T) {
+	s, a := freezeTestSandbox("a")
+	assert.NoError(t, s.FreezeWorkload(context.Background()))
+	a.failResume["a"] = true
+	assert.Error(t, s.ThawWorkload(context.Background()))
+
+	a.failCheck = true
+	a.checks = 0
+	err := s.ThawWorkload(context.Background())
+	assert.Error(t, err)
+	assert.NotErrorIs(t, err, ErrThawNotStarted, "a thaw that began may have let the workload run")
+	assert.Zero(t, a.checks, "the check belongs to the first thaw only")
 }
 
 func TestMarkWorkloadFrozenThenThaw(t *testing.T) {
