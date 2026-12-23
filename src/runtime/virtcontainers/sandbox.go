@@ -2978,6 +2978,13 @@ func (s *Sandbox) StatusContainer(containerID string) (ContainerStatus, error) {
 // EnterContainer is the virtcontainers container command execution entry point.
 // EnterContainer enters an already running container and runs a given command.
 func (s *Sandbox) EnterContainer(ctx context.Context, containerID string, cmd types.Cmd) (VCContainer, *Process, error) {
+	// A process started in a frozen container stops before the guest agent
+	// hears back from it. Refuse here, where the freeze is known, instead
+	// of sending the request into the guest.
+	if s.WorkloadFrozen() {
+		return nil, nil, fmt.Errorf("cannot enter container %s: its workload is held frozen until the restore is confirmed", containerID)
+	}
+
 	// Fetch the container.
 	c, err := s.findContainer(containerID)
 	if err != nil {

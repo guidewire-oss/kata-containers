@@ -9,7 +9,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
+	"time"
+
+	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/types"
 )
 
 // workloadFreeze records whether the sandbox's containers are held frozen
@@ -40,34 +44,70 @@ type workloadFreeze struct {
 // to thaw.
 var ErrWorkloadNotFrozen = errors.New("workload is not frozen")
 
-// freezeTargets returns the containers to freeze or thaw. The caller holds
-// no sandbox lock: the set of containers does not change during a save or
-// the wiring of a restore.
+// workloadFreezeTimeout bounds the freeze, and the undo of a failed one.
+// Freezing is a write to a cgroup file in the guest. A guest that cannot
+// do it in this time is not going to, and the save must not wait for it.
+const workloadFreezeTimeout = 10 * time.Second
+
+// freezeTargets returns the containers to freeze: the workload containers
+// that are running. The sandbox (pause) container shares the sandbox's id
+// and runs nothing that writes; the guest refuses to pause it, and a
+// container that is not running has nothing to stop. The caller holds no
+// sandbox lock: the set of containers does not change during a save or the
+// wiring of a restore.
 func (s *Sandbox) freezeTargets() []*Container {
 	out := make([]*Container, 0, len(s.containers))
-	for _, c := range s.containers {
-		if c != nil {
+	for _, c := range s.thawTargets() {
+		if c.state.State == types.StateRunning {
 			out = append(out, c)
 		}
 	}
 	return out
 }
 
-// FreezeWorkload pauses every container through the in-guest agent. It is
-// all or nothing: if one container cannot be paused, the ones already
-// paused are resumed and the error is returned, leaving the workload
-// running as before.
+// thawTargets returns the containers to thaw: every workload container,
+// whatever state this runtime has on record for it. After a restore the
+// record is rebuilt and need not say "running" for a container that was
+// frozen while running, and a container left frozen never runs again. A
+// container that turns out not to be paused is not an error, see
+// notPaused.
+func (s *Sandbox) thawTargets() []*Container {
+	out := make([]*Container, 0, len(s.containers))
+	for _, c := range s.containers {
+		if c == nil || c.id == s.id {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// notPaused reports whether err is the guest agent saying the container it
+// was asked to resume is not paused. For a thaw that is the wanted state.
+func notPaused(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "not paused")
+}
+
+// FreezeWorkload pauses every workload container through the in-guest
+// agent, within workloadFreezeTimeout. It is all or nothing: if one
+// container cannot be paused, the ones already paused are resumed and the
+// error is returned, leaving the workload running as before.
 func (s *Sandbox) FreezeWorkload(ctx context.Context) error {
 	s.freeze.mu.Lock()
 	defer s.freeze.mu.Unlock()
 	if s.freeze.frozen {
 		return nil
 	}
+	fctx, cancel := context.WithTimeout(ctx, workloadFreezeTimeout)
+	defer cancel()
 	var done []*Container
 	for _, c := range s.freezeTargets() {
-		if err := s.agent.pauseContainer(ctx, s, *c); err != nil {
+		if err := s.agent.pauseContainer(fctx, s, *c); err != nil {
+			// The undo gets its own time: fctx may be what just ran out.
+			uctx, ucancel := context.WithTimeout(context.WithoutCancel(ctx), workloadFreezeTimeout)
+			defer ucancel()
 			for _, d := range done {
-				if rerr := s.agent.resumeContainer(ctx, s, *d); rerr != nil {
+				if rerr := s.agent.resumeContainer(uctx, s, *d); rerr != nil {
 					s.Logger().WithError(rerr).WithField("container", d.id).
 						Error("FreezeWorkload: could not resume a container after a failed freeze")
 				}
@@ -110,17 +150,17 @@ func (s *Sandbox) ThawWorkload(ctx context.Context) error {
 	if s.freeze.frozen {
 		s.freeze.frozen = false
 		s.freeze.unthawed = make(map[string]struct{})
-		for _, c := range s.freezeTargets() {
+		for _, c := range s.thawTargets() {
 			s.freeze.unthawed[c.id] = struct{}{}
 		}
 	}
 	var failed []string
 	var firstErr error
-	for _, c := range s.freezeTargets() {
+	for _, c := range s.thawTargets() {
 		if _, ok := s.freeze.unthawed[c.id]; !ok {
 			continue
 		}
-		if err := s.agent.resumeContainer(ctx, s, *c); err != nil {
+		if err := s.agent.resumeContainer(ctx, s, *c); err != nil && !notPaused(err) {
 			failed = append(failed, c.id)
 			if firstErr == nil {
 				firstErr = err

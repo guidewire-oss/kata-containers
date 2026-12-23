@@ -9,8 +9,11 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/types"
 )
 
 // freezeAgent records container pauses and resumes and fails the ones
@@ -20,10 +23,17 @@ type freezeAgent struct {
 	paused     map[string]bool
 	failPause  map[string]bool
 	failResume map[string]bool
+	hangPause  map[string]bool
+	pauses     []string
 	resumes    []string
 }
 
-func (a *freezeAgent) pauseContainer(_ context.Context, _ *Sandbox, c Container) error {
+func (a *freezeAgent) pauseContainer(ctx context.Context, _ *Sandbox, c Container) error {
+	a.pauses = append(a.pauses, c.id)
+	if a.hangPause[c.id] {
+		<-ctx.Done()
+		return ctx.Err()
+	}
 	if a.failPause[c.id] {
 		return errors.New("pause refused")
 	}
@@ -36,12 +46,15 @@ func (a *freezeAgent) resumeContainer(_ context.Context, _ *Sandbox, c Container
 	if a.failResume[c.id] {
 		return errors.New("resume refused")
 	}
+	if !a.paused[c.id] {
+		return errors.New("container status is: Running, not paused")
+	}
 	a.paused[c.id] = false
 	return nil
 }
 
 func freezeTestSandbox(ids ...string) (*Sandbox, *freezeAgent) {
-	a := &freezeAgent{paused: map[string]bool{}, failPause: map[string]bool{}, failResume: map[string]bool{}}
+	a := &freezeAgent{paused: map[string]bool{}, failPause: map[string]bool{}, failResume: map[string]bool{}, hangPause: map[string]bool{}}
 	s := &Sandbox{
 		ctx:        context.Background(),
 		id:         "sb",
@@ -49,7 +62,7 @@ func freezeTestSandbox(ids ...string) (*Sandbox, *freezeAgent) {
 		containers: map[string]*Container{},
 	}
 	for _, id := range ids {
-		s.containers[id] = &Container{id: id, sandbox: s}
+		s.containers[id] = &Container{id: id, sandbox: s, state: types.ContainerState{State: types.StateRunning}}
 	}
 	return s, a
 }
@@ -103,4 +116,56 @@ func TestMarkWorkloadFrozenThenThaw(t *testing.T) {
 	assert.True(t, s.WorkloadFrozen())
 	assert.NoError(t, s.ThawWorkload(context.Background()))
 	assert.False(t, a.paused["a"])
+}
+
+func TestFreezeWorkloadSkipsTheSandboxContainerAndStoppedOnes(t *testing.T) {
+	// "sb" is the sandbox (pause) container: it shares the sandbox's id.
+	s, a := freezeTestSandbox("sb", "a", "stopped")
+	s.containers["stopped"].state.State = types.StateStopped
+
+	assert.NoError(t, s.FreezeWorkload(context.Background()))
+	assert.Equal(t, []string{"a"}, a.pauses, "only the running workload container is paused")
+	assert.True(t, s.WorkloadFrozen())
+}
+
+func TestFreezeWorkloadGivesUpOnAGuestThatDoesNotAnswer(t *testing.T) {
+	s, a := freezeTestSandbox("a", "b")
+	a.hangPause["a"], a.hangPause["b"] = true, true
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	assert.Error(t, s.FreezeWorkload(ctx))
+	assert.Less(t, time.Since(start), 5*time.Second, "the freeze must not outlast its deadline")
+	assert.False(t, s.WorkloadFrozen(), "a freeze that did not finish leaves the workload unfrozen")
+}
+
+func TestThawWorkloadCoversARestoredContainerThatIsNotRunningOnRecord(t *testing.T) {
+	// After a restore the runtime's record for a container frozen while
+	// running need not say "running"; it must still be thawed.
+	s, a := freezeTestSandbox("sb", "a")
+	s.containers["a"].state.State = types.StateReady
+	a.paused["a"] = true
+	s.MarkWorkloadFrozen()
+
+	assert.NoError(t, s.ThawWorkload(context.Background()))
+	assert.Equal(t, []string{"a"}, a.resumes, "the sandbox container is not resumed, the workload is")
+	assert.False(t, a.paused["a"])
+}
+
+func TestThawWorkloadAcceptsAContainerThatIsNotPaused(t *testing.T) {
+	s, a := freezeTestSandbox("a", "b")
+	a.paused["a"] = true // b was never paused
+	s.MarkWorkloadFrozen()
+
+	assert.NoError(t, s.ThawWorkload(context.Background()), "not paused is the wanted state, not a failure")
+	assert.False(t, s.WorkloadFrozen())
+}
+
+func TestEnterContainerIsRefusedWhileTheWorkloadIsFrozen(t *testing.T) {
+	s, _ := freezeTestSandbox("a")
+	assert.NoError(t, s.FreezeWorkload(context.Background()))
+
+	_, _, err := s.EnterContainer(context.Background(), "a", types.Cmd{})
+	assert.ErrorContains(t, err, "held frozen")
 }

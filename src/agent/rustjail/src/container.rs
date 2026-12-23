@@ -978,6 +978,16 @@ impl BaseContainer for LinuxContainer {
             return Err(anyhow!("exec_id '{}' already exists", p.exec_id));
         }
 
+        // A process started in a paused container is moved into a frozen
+        // cgroup and stops before it reports back. This call would then
+        // wait for it forever, and the caller holds the sandbox lock, so no
+        // later request could run, the resume included. Refuse instead.
+        if self.status() == ContainerState::Paused {
+            return Err(anyhow!(
+                "cannot start a process in a paused container: resume it first"
+            ));
+        }
+
         let tty = p.tty;
         let fifo_file = format!("{}/{}", self.root, EXEC_FIFO_FILENAME);
         info!(logger, "enter container.start!");
@@ -2277,6 +2287,25 @@ mod tests {
             .start(Process::new(&sl(), &oci_process, "123", true, 1, None).unwrap())
             .await;
         assert!(format!("{:?}", ret).contains("no process config"));
+    }
+
+    #[tokio::test]
+    async fn test_linuxcontainer_start_paused() {
+        // A process started in a paused container would be frozen before it
+        // reports back; the start must be refused before anything is forked.
+        let (c, _dir) = new_linux_container();
+        let mut c = c.unwrap();
+        c.status.transition(ContainerState::Paused);
+        let mut oci_process = oci::Process::default();
+        oci_process.set_capabilities(None);
+        let ret = c
+            .start(Process::new(&sl(), &oci_process, "123", false, 1, None).unwrap())
+            .await;
+        assert!(
+            format!("{:?}", ret).contains("paused container"),
+            "Expecting a refusal, Got {:?}",
+            ret
+        );
     }
 
     #[tokio::test]
