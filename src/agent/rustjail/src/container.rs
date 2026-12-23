@@ -323,7 +323,10 @@ impl Container for LinuxContainer {
             // while its status says running would accept a new process, see
             // start(), and could not be resumed.
             if let Err(te) = self.cgroup_manager.as_ref().freeze(FreezerState::Thawed) {
-                warn!(self.logger, "pause failed and could not be undone: {:?}", te);
+                warn!(
+                    self.logger,
+                    "pause failed and could not be undone: {:?}", te
+                );
             }
             return Err(e);
         }
